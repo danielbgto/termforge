@@ -1,7 +1,7 @@
 # TermForge
 
-A connection manager for Linux. SSH, SFTP, RDP and more in tabs, with a folder tree
-for many servers. Written in Rust with GTK 4 and VTE, made for KDE Plasma on Wayland.
+A connection manager for Linux. SSH, SFTP, RDP, web pages and more in tabs, with a folder
+tree for many servers. Written in Rust with GTK 4 and VTE, made for KDE Plasma on Wayland.
 
 Do not judge me for my taste: I 'build' it to serve me, in my environment and by my
 personal preferences. It is heavily inspired by Ásbrú Connection Manager and MobaXterm.
@@ -21,7 +21,11 @@ GNOME, are not tested yet. Please [report](https://github.com/danielbgto/termfor
   anything is replaced or deleted.
 - **RDP** inside a tab or in its own window, with shared clipboard for text and
   pictures, dynamic resolution, the full keyboard and SSH jump hosts.
-- **More types:** VNC, websites, SMB shares, local shells and commands.
+- **Web pages** open in tabs next to your terminals, for example the web interface of a
+  router, firewall or server. Each saved page keeps its own login. Private mode, search
+  in the page and zoom are built in. If a certificate is not trusted, TermForge shows
+  the reason before you decide. One button opens the page in your normal browser.
+- **More types:** VNC, SMB shares, local shells and commands.
 - **Folder tree** with search, favourites and history. It handles thousands of hosts.
 - **Import** from Ásbrú Connection Manager, MobaXterm and `~/.ssh/config`.
 - **Clusters:** type once and send it to several servers.
@@ -103,6 +107,8 @@ The [user guide](docs/guide.md) explains the rest.
   session is still open there. Press R to connect again. This was not seen with Windows.
 - RDP cannot copy files through the clipboard. Use a shared folder.
 - Microsoft RD Gateway is not supported.
+- Web pages in tabs do not download files or open new windows. Use the button for your
+  normal browser.
 - Only x86_64 Linux is built and tested.
 
 ## Help and contributions
