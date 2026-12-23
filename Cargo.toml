@@ -1,0 +1,38 @@
+[package]
+name = "termforge"
+version = "0.31.2"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Connection manager for SSH, SFTP and remote desktops on Linux"
+repository = "https://github.com/danielbgto/termforge"
+publish = false
+
+[dependencies]
+webkit6 = "0.5"
+url = "2"
+tempfile = "3.23"
+sha2 = "0.10"
+serde = { version = "1", features = ["derive"] }
+libc = "0.2"
+regex = "1"
+pcre2 = "0.2.11"
+yaml-rust2 = { version = "0.13.2", default-features = false }
+ksni = { version = "=0.3.7", features = ["blocking"] }
+serde_json = "1"
+encoding_rs = "0.8"
+gtk = { package = "gtk4", version = "0.10", features = ["v4_10"] }
+vte4 = { version = "0.9", features = ["v0_72"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

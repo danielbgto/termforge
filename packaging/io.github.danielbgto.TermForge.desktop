@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=TermForge
+Comment=SSH, SFTP and remote desktops
+Exec=/usr/bin/termforge
+Icon=io.github.danielbgto.TermForge
+Terminal=false
+StartupWMClass=io.github.danielbgto.TermForge
+Categories=System;TerminalEmulator;

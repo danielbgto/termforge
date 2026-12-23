@@ -1,0 +1,43 @@
+name: Bug report
+description: Something does not work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove real host names, addresses, user names and passwords from
+        everything you post, also from screenshots and logs.
+        Report security problems privately instead, under Security → Report a vulnerability.
+  - type: input
+    id: version
+    attributes:
+      label: TermForge version
+      description: Help → About TermForge
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: System
+      description: Distribution, desktop, and Wayland or X11
+      placeholder: Fedora 45, Plasma, Wayland
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options: [SSH or terminal, RDP, SFTP, Import or export, Passwords, Look and settings, Build or package, Other]
+  - type: textarea
+    id: steps
+    attributes:
+      label: What happened, and what did you expect?
+      description: Give the steps, one per line.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Messages
+      description: Text from the terminal or the status bar, if there is any.
+      render: text

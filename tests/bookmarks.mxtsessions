@@ -1,0 +1,11 @@
+[Bookmarks]
+SubRep=Lab\Linux
+ImgNum=42
+Server=#109#0%server.invalid%22%demo%%-1%-1%discard-me%relay.invalid%2222%ops#MobaFont
+[Bookmarks_1]
+SubRep=Lab\Windows
+Desktop=#91#4%pc.invalid%3389%LAB\demo#MobaFont
+Complex=#109#0%app.invalid%22%user%%-1%-1%%a__PIPE__b%22__PIPE__22%ops__PIPE__ops#MobaFont
+Other=#99#7%discard-me%99%test
+[Passwords]
+discard-me=discard-me

@@ -1,0 +1,11 @@
+[Bookmarks_1]
+SubRep=Lab\Web
+ImgNum=42
+Dashboard=#313#11%https://lab.invalid:8443/path__PERCENT__20here?q=1__DIEZE__view%-1%-1%-1%-1%-1%-1%-1%0%0%3%-1%-1%0%-1%0%-1%0%%#MobaFont%10#0# #-1
+Intranet=#313#11%http://intranet.invalid%-1#MobaFont%10
+Alias=#313#11%dashboard.invalid%-1
+Blocked=#313#11%file:///tmp/test%-1
+Embedded=#313#11%https://test:discard-me@lab.invalid/%-1
+Proxy=#313#11%https://lab.invalid/%-1%-1%-1%-1%-1%-1%-1%0%0%3%-1%-1%0%-1%0%-1%3%proxy.invalid%8080
+[Passwords]
+Password=discard-me

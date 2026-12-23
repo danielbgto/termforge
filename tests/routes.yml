@@ -1,0 +1,18 @@
+defaults: {proxy: Jump, jump ip: gw.invalid, jump user: ops, jump port: 2222}
+environments:
+  folder: {name: Imported, _is_group: 1}
+  inherited: {name: Inherited SSH, method: SSH, ip: app, use proxy: 0}
+  explicit: {name: Explicit RDP, method: RDP (xfreerdp), ip: desk, use proxy: 3, jump ip: bastion, jump user: bob, jump port: 22}
+  direct: {name: Direct, method: SSH, ip: direct, use proxy: 2, jump ip: unused}
+  pseudo: {name: Sequential, method: SSH, ip: example, use proxy: 3, jump ip: gw, pseudo jump: 1}
+  socks: {name: Proxy, method: SSH, ip: other, use proxy: 1}
+  missing: {name: Missing, method: SSH, ip: '', parent: folder}
+  broken: {name: Bad jump, method: SSH, ip: internal, use proxy: 3}
+  freerdp: {name: Windows, method: Generic Command, ip: '/usr/bin/xfreerdp3 /v:pc.invalid:3399 /d:LAB /u:alice /p:not-a-real-secret /cert:ignore /dynamic-resolution'}
+  old: {name: Older, method: Generic Command, ip: 'rdesktop -u alice -p not-a-real-secret -g 1024x768 old.invalid:3398'}
+  wayland: {name: Wayland, method: Generic Command, ip: 'wlfreerdp /u:LAB\alice /v:desk.invalid /f'}
+  ssh: {name: CLI, method: Generic Command, ip: 'ssh -p 2222 -J ops@gw:2200 bob@web'}
+  flags: {name: Flags, method: SSH, ip: '-o ServerAliveInterval=20 -l admin app.invalid'}
+  script: {name: Script, method: Generic Command, ip: 'ssh service ; forbidden-example'}
+  dynamic: {name: Dynamic, method: SSH, ip: '<CMD:forbidden-example>'}
+  custom: {name: Custom, method: SSH, ip: host, options: '-o ProxyCommand=forbidden-example'}

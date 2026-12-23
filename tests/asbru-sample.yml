@@ -1,0 +1,47 @@
+---
+environments:
+  __PAC__ROOT__:
+    name: Root
+    _is_group: 1
+  labs:
+    name: "Labs"
+    parent: __PAC__ROOT__
+    _is_group: 1
+  group:
+    name: "Budapest"
+    parent: labs
+    _is_group: 1
+  web:
+    name: Web demo
+    method: SSH
+    parent: group
+    ip: web.example.invalid
+    user: demo
+    port: '2222'
+    favourite: 1
+    description: Example only
+    pass: not-a-real-secret
+    expect: [{send: forbidden-example}]
+  tools:
+    name: Tools
+    method: SSH
+    ip: '2001:db8::23'
+    auth type: publickey
+    passphrase user: operator
+    public key: ~/.ssh/demo
+    parent: labs
+    port: 22
+  other:
+    name: Another web alias
+    method: SSH
+    ip: web.example.invalid
+    user: demo
+    port: '2222'
+    parent: labs
+  excluded:
+    name: Desktop
+    method: RDP
+  bad:
+    name: Unresolved
+    method: SSH
+    ip: <ASK:host>

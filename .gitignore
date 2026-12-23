@@ -1,0 +1,10 @@
+/target/
+/dist/
+__pycache__/
+*.pyc
+
+# Never commit exports, databases or logs. They hold hosts and logins.
+*.sqlite3
+*.sqlite3-*
+/asbru.yml
+/build.log

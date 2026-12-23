@@ -1,0 +1,22 @@
+rules:
+  - description: Critical and failed states
+    regex: '(?i)\b(?:CRITICAL|ERROR|FAIL(?:ED|URE)?|DOWN|DENIED|FATAL|UNREACHABLE)\b'
+    color: 'f#ff646c bold'
+  - description: Attention
+    regex: '(?i)\b(?:WARN(?:ING)?|DEGRADED|RETRY|TIMEOUT|PENDING)\b'
+    color: 'f#ffad52'
+  - description: Healthy states
+    regex: '(?i)\b(?:OK|SUCCESS(?:FUL)?|UP|PASSED|HEALTHY|CONNECTED)\b'
+    color: 'f#5cd892'
+  - description: IPv4 addresses
+    regex: '\b(?:(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\b'
+    color: 'f#67b8ff'
+  - description: MAC addresses
+    regex: '(?i)\b(?:[0-9a-f]{2}:){5}[0-9a-f]{2}\b'
+    color: 'f#d8a2ff'
+  - description: ISO dates and timestamps
+    regex: '\b[0-9]{4}-[0-9]{2}-[0-9]{2}(?:[T ][0-9]{2}:[0-9]{2}:[0-9]{2})?\b'
+    color: 'f#f9d66d'
+  - description: Fully qualified DNS names
+    regex: '(?i)\b(?:[a-z0-9][a-z0-9-]*\.)+[a-z]{2,24}\b'
+    color: 'f#58d8dc'

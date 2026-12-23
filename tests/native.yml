@@ -1,0 +1,9 @@
+environments:
+  00000000-0000-4000-8000-000000000001:
+    name: Command demo
+    method: Generic Command
+    ip: "/usr/bin/printf '%s\\n' 'Hello from TermForge'"
+  00000000-0000-4000-8000-000000000002:
+    name: Example dynamic session
+    method: SSH
+    ip: '<ASK:host>'

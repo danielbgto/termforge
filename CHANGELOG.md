@@ -1,0 +1,113 @@
+# Changelog
+
+Each release lists what changed for users. Versions before 0.31.0 were private test
+versions and were not published.
+
+## 0.31.2 · 2026-12-23
+
+- The build shows no compiler warning any more.
+- Packages no longer contain the home folder and the name of the computer that built them.
+- README: where TermForge comes from, and which systems were tested.
+
+## 0.31.1 · 2026-12-23
+
+- `build-deb.sh` builds a package for Ubuntu and Debian.
+
+## 0.31.0 · 2026-12-23
+
+First public release.
+
+- New README, user guide, security policy and this changelog.
+- The application ID is now `io.github.danielbgto.TermForge`. Connections, settings and
+  saved passwords stay. Pin TermForge to the task bar again if it was pinned.
+- TermForge does not start while a version before 0.31.0 is still running.
+- About shows the copyright and a link to the project.
+
+## Private test versions
+
+### 0.30.9
+
+- Search keeps the folder tree.
+- SSH tunnels: local, remote and SOCKS proxy.
+- Free OpenSSH options for each connection.
+- Imports show their errors in a message.
+
+### 0.30.8
+
+- An embedded RDP desktop gets the whole keyboard, also Alt+Tab and the Super key. The
+  right Ctrl key releases it.
+
+### 0.30.7
+
+- SFTP Refresh shows changes on the server within 2 seconds.
+- Hide toolbar and connections on terminal open stay in effect while other options change.
+- Every menu action can get a shortcut.
+- Retry once after failure answers lost connections only, and works more than once.
+- Timeout and keepalive of a connection also apply to SFTP.
+- The editor marks RDP clients that are not installed.
+
+### 0.30.6
+
+- Import hosts from `~/.ssh/config`.
+
+### 0.30.5
+
+- Zoom with Ctrl and the mouse wheel.
+
+### 0.30.4
+
+- Safer SFTP deletion and log export.
+- RDP through a jump host accepts logins such as `user@domain@gateway`.
+- Fixes for the RDP clipboard, the menu bar, restore and command history.
+
+### 0.30.3
+
+- A clear Highlighting button. Changing it never ends a session.
+
+### 0.30.2
+
+- The menu bar can be hidden.
+
+### 0.30.1
+
+- SFTP deletes folders with content after a separate confirmation.
+- Menu items without an effect are greyed out.
+
+### 0.30.0
+
+- The built-in highlighter uses the rules of ChromaTerm and your own rule file.
+
+### 0.29.x
+
+- Embedded RDP on FreeRDP 3, without an extra X server, with shared clipboard for text
+  and pictures.
+- Tabs move to their own window and back.
+- Tab names show new output. The connections panel can hide by itself.
+- Reconnect or close with one key after a session ends.
+- Function keys and Ctrl or Alt with a letter go to the program in the terminal.
+- Light and dark interface on Plasma.
+
+### 0.27.x and 0.28.0
+
+- SFTP works with servers that restrict permissions, links or renaming.
+- Fast search with thousands of connections, and safe database updates with a backup.
+
+### 0.26.x
+
+- SSH clusters with broadcast input.
+- Folders remember if they are open.
+
+### 0.25.x
+
+- Websites, VNC and SMB. MobaXterm import with jump hosts.
+- Full RDP options. Fedora package. Questions before a running session is closed.
+
+### 0.20 to 0.24
+
+- Session logs and command history. Export and backup.
+- SFTP follows the active pane and SSH sessions in local terminals.
+
+### Before 0.20
+
+- SSH tabs and splits, SFTP, RDP through jump hosts, Ásbrú import, monitoring, tray icon
+  and passwords in the desktop wallet.
