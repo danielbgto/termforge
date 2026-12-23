@@ -1,6 +1,6 @@
 [package]
 name = "termforge"
-version = "0.31.2"
+version = "0.31.4"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Connection manager for SSH, SFTP and remote desktops on Linux"

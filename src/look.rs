@@ -3,13 +3,19 @@
 // Plasma writes the colours of its current scheme to ~/.config/gtk-4.0. They
 // win over the theme, so GTK's light or dark switch alone changes nothing. A
 // choice in TermForge therefore also puts back the theme's own colours.
-use gtk::{gdk,glib,prelude::*};
+use gtk::{gdk,gio,glib,prelude::*};
 use std::cell::{Cell,RefCell};
 
 const NAME:&str="gtk-theme-name";
+// Probe at runtime so GTK 4.10 builds work on newer desktops too.
+const SCHEME:&str="gtk-interface-color-scheme";
+const LEGACY:&str="gtk-application-prefer-dark-theme";
 
 thread_local! {
     static DONE:Cell<Option<i32>>=const {Cell::new(None)};
+    static WATCHED:Cell<bool>=const {Cell::new(false)};
+    static BUSY:Cell<bool>=const {Cell::new(false)};
+    static PINNED:RefCell<Option<(String,gio::Resource)>>=const {RefCell::new(None)};
     static COLOURS:RefCell<Option<gtk::CssProvider>>=const {RefCell::new(None)};
 }
 
@@ -42,30 +48,107 @@ fn complete(colours:String)->String {
     all
 }
 
+// Some themes have only an empty or unfinished part for GTK 4. The window would be
+// transparent and without any spacing.
+fn complete_theme(css:&str)->bool {
+    ["window","button","menubar","padding","background"].iter().all(|part|css.contains(part))
+}
+
+// The packed files of a theme, from the same places and in the same order as GTK.
+fn packed(name:&str,folders:&[std::path::PathBuf],minor:u32)->Option<std::path::PathBuf> {
+    if name.is_empty() || name.contains('/') {return None;}
+    folders.iter().flat_map(|folder|(0..=minor/2).rev().map(move |v|folder.join(name).join(format!("gtk-4.{}",v*2))))
+        .find(|dir|dir.join("gtk.css").is_file()).map(|dir|dir.join("gtk.gresource")).filter(|file|file.is_file())
+}
+
+// Themes such as Yaru and Arc keep their style sheet in a packed file. GTK 4.22 can
+// drop that file when it loads the theme again after a change of the settings, and
+// then draws no theme at all. So TermForge keeps the file of the current theme.
+// The result is true if the theme has a new file.
+fn pin(name:&str)->bool {
+    if PINNED.with(|p|p.borrow().as_ref().is_some_and(|(old,_)|old==name)) {return false;}
+    let mut folders=vec![glib::user_data_dir().join("themes"),glib::home_dir().join(".themes")];
+    folders.extend(glib::system_data_dirs().into_iter().map(|dir|dir.join("themes")));
+    let new=packed(name,&folders,gtk::minor_version()).and_then(|file|gio::Resource::load(file).ok());
+    if let Some(resource)=&new {gio::resources_register(resource);}
+    let found=new.is_some();
+    let old=PINNED.with(|p|p.replace(new.map(|resource|(name.to_owned(),resource))));
+    if let Some((_,resource))=old {gio::resources_unregister(&resource);}
+    found
+}
+
+fn sheet(name:&str,variant:Option<&str>)->String {
+    let theme=gtk::CssProvider::new();
+    theme.load_named(name,variant);
+    theme.to_str().to_string()
+}
+
+// Use GTK's own theme instead of a broken one, and keep a dark desktop dark.
+fn guard(settings:&gtk::Settings) {
+    if std::env::var_os("GTK_THEME").is_some_and(|v|!v.is_empty()) {return;}
+    let follow=DONE.with(Cell::get)==Some(0);
+    let name=settings.property::<Option<glib::GString>>(NAME).unwrap_or_default();
+    if pin(&name) {
+        // GTK may have lost the theme already. Any change of this setting loads it again.
+        settings.set_property(LEGACY,!settings.property::<bool>(LEGACY));
+        settings.reset_property(LEGACY);
+    }
+    let plain=sheet(&name,None);
+    let good=complete_theme(&plain) && complete_theme(&sheet(&name,Some("dark")));
+    // GTK shows its own light theme for a dark theme that it does not have.
+    let dark=name.to_ascii_lowercase().contains("dark") && (!good || family(&name)=="Adwaita" || plain==sheet("Default",None));
+    if !good {
+        eprintln!("The desktop theme {name} is not complete for GTK 4. TermForge uses the GTK theme.");
+        settings.set_property(NAME,"Default");
+    }
+    if follow && dark {darken(settings,true);}
+}
+
+// Newer versions of GTK have the first setting. They still need the second one to
+// load the separate dark file of a theme. GTK also derives values from the theme
+// name, so set that before and the first setting last.
+fn darken(settings:&gtk::Settings,dark:bool) {
+    settings.set_property(LEGACY,dark);
+    if let Some(property)=settings.find_property(SCHEME) {
+        if let Some(value)=glib::EnumClass::with_type(property.value_type())
+            .and_then(|class|class.to_value_by_nick(if dark {"dark"} else {"light"})) {
+            settings.set_property_from_value(SCHEME,&value);
+        }
+    }
+}
+
+fn reset_scheme(settings:&gtk::Settings) {
+    settings.reset_property(LEGACY);
+    if settings.find_property(SCHEME).is_some() {settings.reset_property(SCHEME);}
+}
+
 // 0 follows the desktop, 1 is light and 2 is dark.
 pub fn apply(choice:i32) {
     if DONE.with(|d|d.replace(Some(choice)))==Some(choice) {return;}
     let (Some(settings),Some(display))=(gtk::Settings::default(),gdk::Display::default()) else {return};
-    // Probe at runtime so GTK 4.10 builds work on newer desktops too.
-    let scheme="gtk-interface-color-scheme";
-    let legacy="gtk-application-prefer-dark-theme";
-    let property=settings.find_property(scheme);
     // Start from the desktop's own values each time.
     if let Some(old)=COLOURS.with(|c|c.take()) {gtk::style_context_remove_provider_for_display(&display,&old);}
+    BUSY.with(|b|b.set(true));
     settings.reset_property(NAME);
-    settings.reset_property(if property.is_some() {scheme} else {legacy});
-    if !matches!(choice,1|2) {return;}
-
-    let dark=choice==2;
-    if let Some(property)=property {
-        if let Some(value)=glib::EnumClass::with_type(property.value_type())
-            .and_then(|class|class.to_value_by_nick(if dark {"dark"} else {"light"})) {
-            settings.set_property_from_value(scheme,&value);
-        }
-    } else {settings.set_property(legacy,dark);}
+    reset_scheme(&settings);
+    guard(&settings);
+    // The desktop can change its theme while TermForge runs.
+    if !WATCHED.with(|w|w.replace(true)) {settings.connect_notify_local(Some(NAME),|settings,_|{
+        if BUSY.with(|b|b.replace(true)) {return;}
+        if DONE.with(Cell::get)==Some(0) {reset_scheme(settings);}
+        guard(settings);
+        BUSY.with(|b|b.set(false));
+    });}
     let name=settings.property::<Option<glib::GString>>(NAME).unwrap_or_default();
     let base=family(&name);
-    if base!=name.as_str() {settings.set_property(NAME,base);}
+    let dark=choice==2;
+    if matches!(choice,1|2) {
+        if base!=name.as_str() {pin(base);settings.set_property(NAME,base);}
+        darken(&settings,dark);
+    }
+    BUSY.with(|b|b.set(false));
+    if !matches!(choice,1|2) {return;}
+
     let theme=gtk::CssProvider::new();
     theme.load_named(base,dark.then_some("dark"));
     let colours=gtk::CssProvider::new();
@@ -94,4 +177,29 @@ fn theme_names_and_colours() {
     assert_eq!(family("Sötét"),"Sötét");
     assert_eq!(definitions("@define-color a #fff;\nbutton {\n  color: red;\n}\n@define-color b @a;\n"),
         "@define-color a #fff;\n@define-color b @a;\n");
+}
+
+#[test]
+fn unfinished_themes() {
+    assert!(!complete_theme(""));
+    assert!(!complete_theme("@define-color window_bg_color #fff;\nbutton { padding: 1px; }\n"));
+    assert!(complete_theme("window { background-color: #fff; }\nmenubar, button { padding: 1px; }\n"));
+}
+
+#[test]
+fn packed_theme_files() {
+    let dir=std::env::temp_dir().join(format!("tf-look-{}",std::process::id()));
+    let (one,two)=(dir.join("one"),dir.join("two"));
+    for theme in [one.join("Plain/gtk-4.0"),two.join("Plain/gtk-4.0"),two.join("Arc/gtk-4.0"),two.join("Arc/gtk-4.14")] {
+        std::fs::create_dir_all(&theme).unwrap();
+        std::fs::write(theme.join("gtk.css"),"").unwrap();
+    }
+    for file in ["Plain/gtk-4.0","Arc/gtk-4.0","Arc/gtk-4.14"] {std::fs::write(two.join(file).join("gtk.gresource"),"").unwrap();}
+    let folders=[one,two.clone()];
+    assert_eq!(packed("Arc",&folders,22),Some(two.join("Arc/gtk-4.14/gtk.gresource")));
+    assert_eq!(packed("Arc",&folders,10),Some(two.join("Arc/gtk-4.0/gtk.gresource")));
+    // The first theme with this name wins, and it is not packed.
+    assert_eq!(packed("Plain",&folders,22),None);
+    assert!(packed("",&folders,22).is_none() && packed("../two/Arc",&folders,22).is_none() && packed("Nope",&folders,22).is_none());
+    std::fs::remove_dir_all(dir).unwrap();
 }

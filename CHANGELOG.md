@@ -3,6 +3,18 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.31.4 · 2026-12-23
+
+- With GTK 4.22 and themes such as Yaru or Arc, the window could become transparent
+  after a change of the settings. This is fixed.
+- View → Dark works with these themes and with Greybird, the theme of Xubuntu.
+- System stays dark if the desktop uses a dark theme that GTK 4 does not have.
+
+## 0.31.3 · 2026-12-23
+
+- The window is no longer transparent and squeezed if the desktop theme is not complete
+  for GTK 4. TermForge then uses the look of GTK itself.
+
 ## 0.31.2 · 2026-12-23
 
 - The build shows no compiler warning any more.

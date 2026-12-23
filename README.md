@@ -9,8 +9,8 @@ personal preferences. It is heavily inspired by Ásbrú Connection Manager and M
 ![Main window](docs/images/main.png)
 
 **Status: public beta.** TermForge is in daily use on Fedora 45 with Plasma. It was also
-tested on Ubuntu 26.04 with KWin. Other distributions and desktops, such as GNOME, are
-not tested yet. Please [report](https://github.com/danielbgto/termforge/issues) what you find.
+tested on Ubuntu 26.04 with KWin and Xfce. Other distributions and desktops, such as
+GNOME, are not tested yet. Please [report](https://github.com/danielbgto/termforge/issues) what you find.
 
 ## Features
 
