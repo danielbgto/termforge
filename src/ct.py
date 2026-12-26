@@ -7,6 +7,7 @@ import select
 import struct
 import sys
 import termios
+import time
 
 
 class WindowSizeIO:
@@ -54,6 +55,72 @@ class OutputOS:
         return getattr(os, name)
 
 
+# Output that erases a part of the screen or moves up. Colours do not count.
+REDRAW = re.compile(rb'\x1b\[[0-?]*[ -/]*[JKAFHfdLMPX]')
+
+
+class Together:
+    """Write an erased progress line and its new text at the same time.
+
+    ChromaTerm holds back the end of the output, because it may continue. The
+    line would stay empty for that time, and always with many updates per second.
+    """
+    LIMIT = 0.016
+
+    def __init__(self, stdout, read_ready):
+        self.stdout = stdout
+        self.wait = read_ready
+        self.buffer = self
+        self.data = bytearray()
+        self.since = None
+        self.more = False
+
+    def write(self, data):
+        self.data += data
+        return len(data)
+
+    def flush(self):
+        pass  # read_ready knows if more text follows.
+
+    def release(self):
+        self.since = None
+        if self.data:
+            self.stdout.buffer.write(self.data)
+            self.data.clear()
+        self.stdout.flush()
+
+    def read_ready(self, *fds, timeout=None):
+        more, self.more = self.more, False
+        if more and timeout is None:
+            # ChromaTerm still holds text back and more output has arrived.
+            ready = self.wait(*fds, timeout=0)
+            if ready:
+                return ready
+        if timeout is None or len(self.data) > 65536 or not REDRAW.search(self.data):
+            self.release()
+            return self.wait(*fds, timeout=timeout)
+        now = time.monotonic()
+        if self.since is None:
+            self.since = now
+        left = self.LIMIT - (now - self.since)
+        # An empty result makes ChromaTerm print the rest.
+        ready = self.wait(*fds, timeout=min(timeout, left)) if left > 0 else []
+        self.more = bool(ready)
+        return ready
+
+    def __getattr__(self, name):
+        return getattr(self.stdout, name)
+
+
+class OutputSys:
+    """The sys module with another stdout, only for ChromaTerm's main module."""
+    def __init__(self, stdout):
+        self.stdout = stdout
+
+    def __getattr__(self, name):
+        return getattr(sys, name)
+
+
 def main():
     try:
         from chromaterm import __main__ as ct_module
@@ -73,6 +140,14 @@ def main():
                 # Full-screen programs redraw fragments and use their own colours.
                 return data if output.fullscreen else super().highlight(data)
         ct_module.Config = Config
+    if getattr(ct_module, 'sys', None) is sys and callable(getattr(ct_module, 'read_ready', None)):
+        screen = Together(sys.stdout, ct_module.read_ready)
+        ct_module.sys = OutputSys(screen)
+        ct_module.read_ready = screen.read_ready
+        try:
+            return ct_main()
+        finally:
+            screen.release()
     return ct_main()
 
 

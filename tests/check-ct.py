@@ -48,3 +48,34 @@ assert not any(partial.search(part) for part in parts),parts
 assert output.fullscreen
 print("ChromaTerm split sequences and full-screen detection passed.")
 print("ChromaTerm PTY size forwarding passed.")
+# An erased line is written together with its new text, at the latest after the limit.
+import io
+class Screen:
+    def __init__(self):
+        self.buffer=io.BytesIO()
+    def flush(self):
+        pass
+answers=[]
+def wait(*fds,timeout=None):
+    answer=answers.pop(0)
+    if not answer:
+        time.sleep(timeout)
+    return answer
+screen=Screen()
+both=module["Together"](screen,wait)
+shown=screen.buffer.getvalue
+both.buffer.write(b"\r\x1b[K")
+both.flush()
+answers[:]=[[5],[5]]
+assert both.read_ready(5,timeout=1/64)==[5] and both.read_ready(5)==[5] and shown()==b""
+answers[:]=[[]]
+assert both.read_ready(5,timeout=1)==[] and shown()==b""
+assert both.read_ready(5,timeout=1)==[]
+both.buffer.write(b"12 of 200")
+answers[:]=[[5]]
+assert both.read_ready(5)==[5] and shown()==b"\r\x1b[K12 of 200"
+# Ordinary output is not delayed.
+both.buffer.write(b"\x1b[1mtext\r\n")
+answers[:]=[[5]]
+assert both.read_ready(5,timeout=1/64)==[5] and shown().endswith(b"text\r\n")
+print("ChromaTerm progress lines passed.")

@@ -141,9 +141,15 @@ only for this.
 ## Other connection types
 
 - **VNC** opens `remote-viewer` in its own window. Check if the connection is encrypted.
-- **Web browser** opens a page in a tab. Each saved site has its own cookies. *Private
-  browsing* keeps nothing. If a certificate is refused, you can continue in a private
-  tab after checking it. Use the external browser for downloads and pop-up logins.
+- **Web browser** opens a page in a tab, for example the web interface of a router. Choose
+  *Web Browser (HTTP/HTTPS)* as the protocol and enter the address.
+  - Each saved page has its own cookies, so two logins to the same site do not mix.
+    *Private browsing* keeps nothing.
+  - The bar has buttons to search in the page, to zoom and to open the page in your normal
+    browser. TermForge remembers the zoom of each saved page.
+  - If a certificate is not trusted, TermForge shows the reason and the details. After you
+    check them, you can continue in a private tab. The exception ends with that tab.
+  - Use your normal browser for downloads and for logins that open a new window.
 - **SMB** opens a share in Dolphin.
 - **Local shell** and **Generic command** run on your computer. A command is one program
   with its arguments, without pipes. You are asked before it runs.

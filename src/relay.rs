@@ -1,6 +1,6 @@
 // Linux PTY relay for the built-in highlighter. Runs before GTK initialization.
 use std::{env,fs::File,io::{self,IsTerminal,Read,Write},os::fd::{AsRawFd,FromRawFd},
-          os::unix::process::{CommandExt,ExitStatusExt},process::{self,Command}};
+          os::unix::process::{CommandExt,ExitStatusExt},process::{self,Command},time::{Duration,Instant}};
 use crate::{engine,highlight::{Filter,Rules}};
 
 pub const FLAG:&str="--termforge-highlight";
@@ -87,10 +87,31 @@ fn run()->io::Result<i32> {
     Ok(status.code().unwrap_or_else(||128+status.signal().unwrap_or(1)))
 }
 
+// Progress lines are erased and written again many times each second. The filter
+// holds back the new text for a moment, because it may continue. Without the text,
+// the terminal would show an empty line. So both go out together, after this time
+// at the latest.
+const TOGETHER:Duration=Duration::from_millis(16);
+
+// Output that erases a part of the screen or moves up. Colours do not count.
+fn redraws(data:&[u8])->bool {
+    let mut rest=data;
+    while let Some(at)=rest.windows(2).position(|w|w==b"\x1b[") {
+        rest=&rest[at+2..];
+        match rest.iter().find(|b|(64..=126).contains(*b)) {
+            Some(b'J'|b'K'|b'A'|b'F'|b'H'|b'f'|b'd'|b'L'|b'M'|b'P'|b'X')=>return true,
+            Some(_)=>(),
+            None=>return false,
+        }
+    }
+    false
+}
+
 fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filter:Option<Filter>,mut writer:Option<crate::record::Writer>,switch:Option<std::path::PathBuf>)->io::Result<bool> {
     let fd=master.as_raw_fd();
-    let mut checked=std::time::Instant::now();
-    let mut looked=None::<std::time::Instant>;
+    let mut checked=Instant::now();
+    let mut kept=None::<Instant>;
+    let mut looked=None::<Instant>;
     let mut input=[0u8;8192];
     let mut output=[0u8;16384];
     let mut painted=Vec::with_capacity(32768);
@@ -102,6 +123,7 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
             libc::pollfd{fd,events:libc::POLLIN | if first<end {libc::POLLOUT} else {0},revents:0}
         ];
         let timeout=match &filter {Some(f) if f.waiting()=>if f.typing() {5} else {16},_=>120};
+        let timeout=kept.map_or(timeout,|t|timeout.min(TOGETHER.saturating_sub(t.elapsed()).as_millis() as i32));
         let n=unsafe {libc::poll(poll.as_mut_ptr(),2,timeout)};
         if n<0 {
             let e=io::Error::last_os_error();
@@ -119,7 +141,7 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
         if let (Some(f),Some(path))=(&mut filter,&switch) {
             if looked.is_none_or(|t|t.elapsed().as_millis()>=200) {
                 if let Some(on)=engine::read(path) {f.enable(on);}
-                looked=Some(std::time::Instant::now());
+                looked=Some(Instant::now());
             }
         }
         let mut done=false;
@@ -139,9 +161,14 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
         if let Some(f)=&mut filter {
             if done {f.finish(&mut painted);} else if n==0 {f.idle(&mut painted);}
             // Also during output that never pauses.
-            if checked.elapsed().as_secs()>=2 {f.refresh();checked=std::time::Instant::now();}
+            if checked.elapsed().as_secs()>=2 {f.refresh();checked=Instant::now();}
         }
-        if !painted.is_empty() {
+        if let Some(f)=filter.as_mut().filter(|f|!done && f.waiting() && painted.len()<65536 && redraws(&painted)) {
+            if kept.get_or_insert_with(Instant::now).elapsed()<TOGETHER {
+                // Keep it until the text is complete.
+            } else {f.idle(&mut painted);kept=None;}
+        } else {kept=None;}
+        if !painted.is_empty() && kept.is_none() {
             stdout.write_all(&painted)?;
             stdout.flush()?;
             painted.clear();
@@ -167,4 +194,10 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
             }
         }
     }
+}
+
+#[test]
+fn output_that_draws_again() {
+    for text in ["\r\x1b[K","\x1b[2K12%","a\x1b[31mb\x1b[1A","\x1b[H\x1b[J"] {assert!(redraws(text.as_bytes()),"{text:?}");}
+    for text in ["","plain\r\n","\x1b[1;31mred\x1b[0m\r\n","12%\r","\x1b[?25l","\x1b[","\x1b[3"] {assert!(!redraws(text.as_bytes()),"{text:?}");}
 }

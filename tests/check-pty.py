@@ -199,3 +199,31 @@ printf 'normal-output\n'
     finally:
         if proc.poll() is None: proc.kill();proc.wait()
         os.close(slave);os.close(master)
+
+# A progress line is never shown empty between "erase the line" and its new text.
+master, slave = os.openpty()
+termios.tcsetwinsize(slave,(27,92))
+rate = """import os,time
+for i in range(200):
+    os.write(1,b'\\r\\x1b[K%3d of 200 packages' % i)
+    time.sleep(1/120)
+os.write(1,b' complete')"""
+proc = subprocess.Popen([binary,"--termforge-highlight","/usr/bin/python3","-I","-c",rate],
+                        stdin=slave,stdout=slave,stderr=slave,cwd=root,env=env)
+pictures=[]
+try:
+    data.clear()
+    while b'complete' not in data:
+        assert select.select([master],[],[],10)[0], bytes(data)
+        part=os.read(master,8192)
+        data.extend(part)
+        if b'\x1b[K' in part: pictures.append(part.endswith(b'\x1b[K'))
+    # The old way showed an empty line every time.
+    assert len(pictures)>40 and sum(pictures)<len(pictures)/5, (len(pictures),sum(pictures))
+    print("Fast progress lines stay visible.")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+    proc.wait()
+    os.close(master)
+    os.close(slave)

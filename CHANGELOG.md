@@ -3,6 +3,12 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.31.5 · 2026-12-26
+
+- Progress lines, such as those of dnf, no longer flicker or disappear with
+  highlighting. Both ChromaTerm and the built-in highlighting were affected.
+- README and user guide describe web pages in tabs.
+
 ## 0.31.4 · 2026-12-23
 
 - With GTK 4.22 and themes such as Yaru or Arc, the window could become transparent
