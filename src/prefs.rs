@@ -27,6 +27,7 @@ const LOOK:&[Field]=&[
     ("saved_tint","Saved password colour",0,Choice(&["Theme","Foreground","Background"])),
     ("icon_style","Connection, toolbar and SFTP icons",1,Choice(&["Monochrome","Colourful"])),
     ("icon_kind","Protocol icons in the list and in tabs",0,Choice(&["Pictures","Text · monochrome","Text · colourful"])),
+    ("tab_lines","Lines of tabs · for tabs at the top or bottom",0,Choice(&["One line","Up to 2 lines","Up to 3 lines","As many as needed"])),
     ("tab_proto","Protocol in tab titles, such as SSH",0,Choice(&["Before the name","After the name","Hidden"])),
     ("tab_fit","Tab width",0,Choice(&["Fixed","Fits the title"])),
     ("tip_size","Connection pop-up",1,Choice(&["Short","Normal","All details"])),

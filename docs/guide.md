@@ -241,6 +241,8 @@ broadcasting. Check every prompt first and never send passwords this way.
 - Preferences → Look and Feel has more choices for connections and tabs:
   - Protocol icons: pictures, or text such as SSH and RDP, plain or colourful.
   - Protocol in tab titles: before the name, after it, or hidden.
+  - Lines of tabs: one line that scrolls, up to two or three lines, or as many as needed.
+    It applies to tabs at the top or bottom.
   - Tab width: fixed, or as wide as the title.
   - Connection pop-up: short, normal or all details.
   - The line below the connection list can be turned off.

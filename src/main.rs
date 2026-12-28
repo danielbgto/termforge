@@ -39,6 +39,7 @@ mod detach;
 mod drawer;
 mod tip;
 mod session;
+mod shelf;
 mod ssh_options;
 use gtk::{gio, glib, prelude::*, Orientation::{Horizontal, Vertical}};
 mod terminal;
@@ -959,6 +960,13 @@ fn build(app: &gtk::Application) {
             button.tf-attach, button.tf-attach label, button.tf-attach image {color: #3b8eea; opacity: 1;}
             notebook.tf-drop {outline: 3px solid #3b8eea; outline-offset: -3px;}
             .tf-drawer {border-left: 1px solid alpha(currentColor,0.3); border-right: 1px solid alpha(currentColor,0.3);}
+            popover.tf-tab-list button.flat, popover.tf-tab-list button.flat:hover, popover.tf-tab-list button.flat:active {color: inherit; padding: 5px 8px; margin: 0; border-radius: 5px;}
+            popover.tf-tab-list button.flat:hover, popover.tf-tab-list button.flat:focus-visible {background: alpha(currentColor,0.12);}
+            button.tf-more {color: inherit; padding: 2px 4px; min-width: 16px; min-height: 16px;}
+            button.tf-more:disabled {opacity: 0.3;}
+            tab.tf-moving {opacity: 0.5;}
+            tab.tf-before {box-shadow: inset 3px 0 #3b8eea;}
+            tab.tf-after {box-shadow: inset -3px 0 #3b8eea;}
             .tf-grip {min-width: 7px;}
             .tf-grip:hover, .tf-grip.tf-held {background: alpha(currentColor,0.25);}
             label.tf-badge {font-size: 7.5pt; font-weight: bold; min-width: 27px; padding: 0 3px; border-radius: 4px; border: 1px solid alpha(currentColor,0.45);}
@@ -1101,9 +1109,10 @@ fn build(app: &gtk::Application) {
     pane.set_shrink_start_child(false);
     ui.tabs.set_scrollable(true);
     tab_nav::install(&ui.tabs, None);
+    let book = shelf::install(&ui.tabs, None);
     tab_nav::shortcuts(&ui, &win, &ui.tabs);
     detach::install(&ui.tabs, &win);
-    pane.set_end_child(Some(&ui.tabs));
+    pane.set_end_child(Some(&book));
     let width: i32 = ui.db.query_row("SELECT value FROM preferences WHERE key='sidebar'",[],
         |r| r.get(0)).unwrap_or(265);
     pane.set_position(width.clamp(180,700));
@@ -1485,24 +1494,30 @@ fn add_tab(tabs: &gtk::Notebook, page: &gtk::Box, title: &str) {
     });
     header.append(&close);
     // Bind to the clicked page, even when it is inactive or reordered.
+    let target=page.downgrade();
+    on_middle_click(&header,move ||{
+        let Some(page)=target.upgrade() else {return};
+        if let Some(book)=detach::home(&page) {close_tab(&book,page.upcast_ref(),true);}
+    });
+    let weak=page.downgrade();
+    tab_nav::wheel(&header,move ||weak.upgrade().and_then(|p|detach::home(&p)));
+    let i = tabs.append_page(page, Some(&header));
+    tabs.set_tab_reorderable(page, true);
+    tabs.set_current_page(Some(i));
+    terminal::tab_style(tabs);
+}
+
+fn on_middle_click(widget:&gtk::Box,close:impl Fn()+'static) {
     let middle=gtk::GestureClick::new();
     middle.set_button(2);
     middle.set_propagation_phase(gtk::PropagationPhase::Capture);
     middle.connect_pressed(|gesture,_,_,_| {
         gesture.set_state(gtk::EventSequenceState::Claimed);
     });
-    let target=page.downgrade();
     middle.connect_released(move |gesture,_,x,y| {
-        if !gesture.widget().is_some_and(|header|header.contains(x,y)) {return;}
-        let Some(page)=target.upgrade() else {return};
-        if let Some(book)=detach::home(&page) {close_tab(&book,page.upcast_ref(),true);}
+        if gesture.widget().is_some_and(|w|w.contains(x,y)) {close();}
     });
-    header.add_controller(middle);
-    tab_nav::wheel(&header);
-    let i = tabs.append_page(page, Some(&header));
-    tabs.set_tab_reorderable(page, true);
-    tabs.set_current_page(Some(i));
-    terminal::tab_style(tabs);
+    widget.add_controller(middle);
 }
 
 fn confirm_tab_close(split:bool,terminal:bool,middle:bool,ended:bool)->bool {

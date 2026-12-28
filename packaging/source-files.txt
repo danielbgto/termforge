@@ -105,6 +105,7 @@ src/removal.rs
 src/restore.py
 src/restore.rs
 src/session.rs
+src/shelf.rs
 src/smb.rs
 src/store.rs
 src/tab_nav.rs

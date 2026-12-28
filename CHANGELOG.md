@@ -3,6 +3,12 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.31.7 · 2026-12-28
+
+- Tabs can take several lines: up to two, up to three, or as many as needed. Dragging,
+  closing, the menu and separate windows work as with one line.
+- The list of open tabs is easy to read again. Themes such as Breeze made its text grey.
+
 ## 0.31.6 · 2026-12-28
 
 - Tabs can be as wide as their title.

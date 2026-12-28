@@ -1066,7 +1066,7 @@ pub fn tab_style(tabs:&gtk::Notebook) {
         let settings=p.borrow();
         let Some(c)=settings.as_ref() else {return};
         let count=tabs.n_pages();
-        tabs.set_show_tabs(!c.on("hide_single") || count>1 || crate::detach::detached(tabs));
+        let visible=!c.on("hide_single") || count>1 || crate::detach::detached(tabs);
         for i in 0..count {
             let Some(page)=tabs.nth_page(Some(i)) else {continue};
             let Some(header)=tabs.tab_label(&page) else {continue};
@@ -1084,6 +1084,11 @@ pub fn tab_style(tabs:&gtk::Notebook) {
                 if !c.on("tab_activity") {label.remove_css_class("tf-activity");}
             }
         }
+        // Tabs at the side are a list already.
+        let side=c.get("tab_pos")>1;
+        if let Some(shelf)=crate::shelf::of(tabs) {
+            shelf.configure(if side {0} else {c.get("tab_lines")},visible,c.get("tab_pos")==1);
+        } else {tabs.set_show_tabs(visible);}
     });
 }
 

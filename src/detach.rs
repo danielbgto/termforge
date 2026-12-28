@@ -125,16 +125,10 @@ fn open(from:&gtk::Notebook)->Option<gtk::Notebook> {
     let book=gtk::Notebook::new();
     book.add_css_class(CLASS);
     book.set_scrollable(true);
-    win.set_child(Some(&book));
-    let back=gtk::Button::new();
-    let content=gtk::Box::new(Horizontal,6);
-    content.append(&gtk::Image::from_icon_name("view-restore-symbolic"));
-    content.append(&gtk::Label::new(Some("Attach back")));
-    back.set_child(Some(&content));
-    for class in ["flat","tf-attach"] {back.add_css_class(class);}
-    back.set_tooltip_text(Some("Return this tab to the main window"));
-    back.set_action_name(Some("win.detach-tab"));
+    let back=back_button();
+    let above=back_button();
     tab_nav::install(&book,Some(&back));
+    win.set_child(Some(&crate::shelf::install(&book,Some(&above))));
     tab_nav::shortcuts(&desktop.ui,&win,&book);
     install(&book,&win);
 
@@ -182,6 +176,18 @@ fn open(from:&gtk::Notebook)->Option<gtk::Notebook> {
     });
     style(&Settings::load(&desktop.ui));
     Some(book)
+}
+
+fn back_button()->gtk::Button {
+    let back=gtk::Button::new();
+    let content=gtk::Box::new(Horizontal,6);
+    content.append(&gtk::Image::from_icon_name("view-restore-symbolic"));
+    content.append(&gtk::Label::new(Some("Attach back")));
+    back.set_child(Some(&content));
+    for class in ["flat","tf-attach"] {back.add_css_class(class);}
+    back.set_tooltip_text(Some("Return this tab to the main window"));
+    back.set_action_name(Some("win.detach-tab"));
+    back
 }
 
 fn close(book:&gtk::Notebook) {
@@ -241,6 +247,7 @@ fn bounds(widget:&gtk::Widget,book:&gtk::Notebook)->Option<(f64,f64,f64,f64)> {
 }
 // The whole bar, also its empty part, and not only the tabs.
 fn strip(book:&gtk::Notebook)->Option<(f64,f64,f64,f64)> {
+    if let Some(shelf)=crate::shelf::shown(book) {return bounds(&shelf.bar()?,book);}
     let mut w=book.tab_label(&book.nth_page(Some(0))?)?;
     loop {
         let parent=w.parent()?;
@@ -254,6 +261,7 @@ fn on_strip(book:&gtk::Notebook,x:f64,y:f64)->bool {
 }
 fn tab_at(book:&gtk::Notebook,x:f64,y:f64)->Option<gtk::Widget> {
     if !on_strip(book,x,y) {return None;}
+    if let Some(shelf)=crate::shelf::shown(book) {return shelf.at(book.upcast_ref(),x,y);}
     pages(book).into_iter().find(|page|{
         book.tab_label(page).and_then(|h|h.parent()).filter(|t|t.is_mapped())
             .and_then(|t|bounds(&t,book)).is_some_and(|area|outside(x,y,area)<=0.)
@@ -261,6 +269,7 @@ fn tab_at(book:&gtk::Notebook,x:f64,y:f64)->Option<gtk::Widget> {
 }
 fn place(book:&gtk::Notebook,page:&gtk::Widget,x:f64,y:f64)->Option<u32> {
     if !on_strip(book,x,y) {return None;}
+    if let Some(shelf)=crate::shelf::shown(book) {return shelf.place(page,book.upcast_ref(),x,y);}
     let side=matches!(book.tab_pos(),gtk::PositionType::Left|gtk::PositionType::Right);
     let middles:Vec<_>=pages(book).iter().filter(|p|*p!=page)
         .filter_map(|p|bounds(&book.tab_label(p)?,book))
@@ -277,11 +286,22 @@ fn point(book:&gtk::Notebook,event:&gdk::Event)->Option<(f64,f64)> {
     Some((p.x() as f64,p.y() as f64))
 }
 
-// Watch only. GTK still selects and reorders tabs inside the strip.
+// The widget with the tabs and the pages. Events of both bars pass through it.
+fn frame(book:&gtk::Notebook)->gtk::Widget {
+    crate::shelf::of(book).and_then(|s|s.frame()).unwrap_or_else(||book.clone().upcast())
+}
+// The visible tab of a page.
+fn tab_widget(book:&gtk::Notebook,page:&gtk::Widget)->Option<gtk::Widget> {
+    match crate::shelf::shown(book) {Some(shelf)=>shelf.tab_of(page),None=>book.tab_label(page)}
+}
+
+// Watch only. GTK still selects and reorders tabs inside its own strip. Tabs in
+// lines move here, once the button is released.
 fn watch(book:&gtk::Notebook) {
     let events=gtk::EventControllerLegacy::new();
     events.set_propagation_phase(gtk::PropagationPhase::Capture);
     let held=RefCell::new(None::<glib::WeakRef<gtk::Widget>>);
+    let (start,target)=(Cell::new((0.,0.)),Cell::new(None::<u32>));
     let weak=book.downgrade();
     events.connect_event(move |_,event|{
         use gdk::EventType as E;
@@ -292,15 +312,33 @@ fn watch(book:&gtk::Notebook) {
                 let page=if first {
                     point(&book,event).filter(|&(x,y)|!on_button(&book,x,y)).and_then(|(x,y)|tab_at(&book,x,y))
                 } else {None};
+                if page.is_some() {start.set(point(&book,event).unwrap_or_default());}
                 held.replace(page.map(|p|p.downgrade()));
             }
-            E::ButtonRelease|E::GrabBroken=>{held.take();}
+            E::ButtonRelease|E::GrabBroken=>{
+                let page=held.take().and_then(|w|w.upgrade());
+                let Some(at)=target.take() else {return glib::Propagation::Proceed};
+                if let Some(shelf)=crate::shelf::shown(&book) {shelf.hint(None);}
+                if event.event_type()==E::ButtonRelease {if let Some(page)=page {book.reorder_child(&page,Some(at));}}
+            }
             E::MotionNotify if held.borrow().is_some()=>{
-                if !event.modifier_state().contains(gdk::ModifierType::BUTTON1_MASK) {held.take();}
+                if !event.modifier_state().contains(gdk::ModifierType::BUTTON1_MASK) {
+                    held.take();
+                    if target.take().is_some() {if let Some(s)=crate::shelf::shown(&book) {s.hint(None);}}
+                }
                 else if let (Some((x,y)),Some(area))=(point(&book,event),strip(&book)) {
                     if outside(x,y,area)>LOOSE {
                         let page=held.take().and_then(|w|w.upgrade());
+                        target.set(None);
+                        if let Some(shelf)=crate::shelf::shown(&book) {shelf.hint(None);}
                         if let Some(page)=page.filter(|p|book.page_num(p).is_some()) {begin(&book,&page,event);}
+                    } else if let Some(shelf)=crate::shelf::shown(&book) {
+                        let from=start.get();
+                        let page=held.borrow().as_ref().and_then(|w|w.upgrade());
+                        if target.get().is_none() && (x-from.0).abs().max((y-from.1).abs())<8. {return glib::Propagation::Proceed;}
+                        if let Some(at)=page.as_ref().and_then(|p|place(&book,p,x,y)) {
+                            if target.replace(Some(at))!=Some(at) {shelf.hint(page.as_ref().map(|p|(p,at)));}
+                        }
                     }
                 }
             }
@@ -308,7 +346,7 @@ fn watch(book:&gtk::Notebook) {
         }
         glib::Propagation::Proceed
     });
-    book.add_controller(events);
+    frame(book).add_controller(events);
 }
 // Right click anywhere on a tab, also on its edge.
 fn menu(book:&gtk::Notebook) {
@@ -318,9 +356,11 @@ fn menu(book:&gtk::Notebook) {
     let weak=book.downgrade();
     click.connect_pressed(move |gesture,_,x,y|{
         let Some(book)=weak.upgrade() else {return};
+        let Some(at)=gesture.widget().and_then(|w|w.compute_point(&book,&gtk::graphene::Point::new(x as f32,y as f32))) else {return};
+        let (x,y)=(at.x() as f64,at.y() as f64);
         let Some(page)=tab_at(&book,x,y) else {return};
         gesture.set_state(gtk::EventSequenceState::Claimed);
-        let Some(header)=book.tab_label(&page) else {return};
+        let Some(header)=tab_widget(&book,&page) else {return};
         let Some(p)=book.compute_point(&header,&gtk::graphene::Point::new(x as f32,y as f32)) else {return};
         // The entries act on the current tab.
         tab_nav::select(&book,&page);
@@ -329,16 +369,18 @@ fn menu(book:&gtk::Notebook) {
         items.push(("Close tab","close"));
         crate::popup(&header,p.x() as f64,p.y() as f64,&items);
     });
-    book.add_controller(click);
+    frame(book).add_controller(click);
 }
 // The close button in a tab keeps its normal press and release.
 fn on_button(book:&gtk::Notebook,x:f64,y:f64)->bool {
-    book.pick(x,y,gtk::PickFlags::DEFAULT).is_some_and(|w|w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some())
+    let frame=frame(book);
+    let Some(p)=book.compute_point(&frame,&gtk::graphene::Point::new(x as f32,y as f32)) else {return false};
+    frame.pick(p.x() as f64,p.y() as f64,gtk::PickFlags::DEFAULT).is_some_and(|w|w.is::<gtk::Button>() || w.ancestor(gtk::Button::static_type()).is_some())
 }
 
 fn begin(book:&gtk::Notebook,page:&gtk::Widget,event:&gdk::Event) {
     let (Some(surface),Some(device))=(book.native().and_then(|n|n.surface()),event.device()) else {return};
-    let Some(tab)=book.tab_label(page) else {return};
+    let Some(tab)=tab_widget(book,page) else {return};
     let picture=gtk::WidgetPaintable::new(Some(&tab)).current_image();
     // End GTK's own reordering first, or it would move another tab later.
     let controllers=book.observe_controllers();

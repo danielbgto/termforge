@@ -18,16 +18,15 @@ pub fn select(book: &gtk::Notebook, page: &gtk::Widget) {
 }
 
 // Install on headers only. Terminal, browser and file views keep their own scrolling.
-pub fn wheel(header: &gtk::Box) {
+pub fn wheel(header: &gtk::Box, book: impl Fn() -> Option<gtk::Notebook> + 'static) {
     let flags = gtk::EventControllerScrollFlags::BOTH_AXES | gtk::EventControllerScrollFlags::DISCRETE;
     let scroll = gtk::EventControllerScroll::new(flags);
     scroll.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let weak = header.downgrade();
     scroll.connect_scroll(move |controller, dx, dy| {
         if controller.current_event_state().intersects(gtk::gdk::ModifierType::CONTROL_MASK) {
             return glib::Propagation::Proceed;
         }
-        let Some(book) = weak.upgrade().and_then(|h| crate::detach::home(&h)) else { return glib::Propagation::Proceed };
+        let Some(book) = book() else { return glib::Propagation::Proceed };
         if let Some(i) = book.current_page().and_then(|i| adjacent(i, book.n_pages(), dx, dy)) {
             if let Some(page) = book.nth_page(Some(i)) { select(&book, &page); }
         }
@@ -112,16 +111,33 @@ fn protocol_moves_in_titles() {
 
 // Open the list of tabs. It is the last widget after the tabs.
 pub fn find(book: &gtk::Notebook) {
+    if let Some(shelf) = crate::shelf::shown(book) {
+        if shelf.menu().is_mapped() { shelf.menu().popup(); }
+        return;
+    }
     let Some(end) = book.action_widget(gtk::PackType::End) else { return };
     let menu = end.clone().downcast::<gtk::MenuButton>().ok().or_else(|| end.last_child().and_downcast());
     if let Some(menu) = menu.filter(|m| m.is_mapped()) { menu.popup(); }
 }
 
 pub fn install(book: &gtk::Notebook, extra: Option<&gtk::Button>) {
+    let menu = list(book);
+    if let Some(button) = extra {
+        let row = gtk::Box::new(Horizontal, 2);
+        row.append(button);
+        row.append(&menu);
+        book.set_action_widget(&row, gtk::PackType::End);
+    } else { book.set_action_widget(&menu, gtk::PackType::End); }
+}
+
+// The button that opens the list of tabs.
+pub fn list(book: &gtk::Notebook) -> gtk::MenuButton {
     let menu = gtk::MenuButton::builder().icon_name("pan-down-symbolic")
         .tooltip_text("Find an open tab").build();
     menu.add_css_class("flat");
     let popup = gtk::Popover::new();
+    // Themes have rules for the close buttons of tabs. They must not reach the list.
+    popup.add_css_class("tf-tab-list");
     let body = crate::padded(Vertical, 6, 6);
     let entry = gtk::Entry::builder().placeholder_text("Find by title or #number").build();
     body.append(&entry);
@@ -211,12 +227,7 @@ pub fn install(book: &gtk::Notebook, extra: Option<&gtk::Button>) {
         scroll.vadjustment().set_value(0.);
     });
     menu.set_popover(Some(&popup));
-    if let Some(button) = extra {
-        let row = gtk::Box::new(Horizontal, 2);
-        row.append(button);
-        row.append(&menu);
-        book.set_action_widget(&row, gtk::PackType::End);
-    } else { book.set_action_widget(&menu, gtk::PackType::End); }
+    menu
 }
 
 fn matches_tab(description: &str, query: &str) -> bool {
