@@ -236,7 +236,15 @@ broadcasting. Check every prompt first and never send passwords this way.
 
 - View → Dark, Light or System. Terminal colours and fonts are under Preferences →
   Terminal Options.
-- The connections panel can be on either side and can hide by itself.
+- The connections panel can be on either side and can hide by itself. Drag its edge to
+  change the width. This also works while it is set to hide.
+- Preferences → Look and Feel has more choices for connections and tabs:
+  - Protocol icons: pictures, or text such as SSH and RDP, plain or colourful.
+  - Protocol in tab titles: before the name, after it, or hidden.
+  - Tab width: fixed, or as wide as the title.
+  - Connection pop-up: short, normal or all details.
+  - The line below the connection list can be turned off.
+- Preferences → Advanced sets the rows in the list of open tabs.
 - Ctrl+Shift+M hides the menu bar and shows it again.
 - The tray icon can keep TermForge running when you close the window. File → Quit ends it.
 

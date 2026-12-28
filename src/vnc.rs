@@ -42,7 +42,7 @@ pub fn open(ui:&Ui,name:&str,r:&Remote,id:i64){
         return;
     }
     crate::terminal::open_retry(&ui.tabs,&format!("VNC · {name}"),vec![VIEWER.into(),url],false,
-        crate::zoom::Key::new(id,Some(r)),"computer-symbolic",None);
+        crate::zoom::Key::new(id,Some(r)),"vnc",None);
 }
 
 #[test]

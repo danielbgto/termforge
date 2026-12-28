@@ -42,7 +42,7 @@ pub fn image(symbol:&str)->gtk::Image {
     gtk::Image::from_gicon(&gtk::gio::ThemedIcon::from_names(&names(symbol)))
 }
 
-pub fn tree(symbol:&str,colour:bool,local:bool)->gtk::Image {
+fn tree(symbol:&str,colour:bool,local:bool)->gtk::Image {
     if !colour {return image(symbol);}
     if symbol=="web-browser-symbolic" {
         let icon=image(symbol);
@@ -64,6 +64,45 @@ pub fn tree(symbol:&str,colour:bool,local:bool)->gtk::Image {
         image.set_pixel_size(18);
         image
     })
+}
+
+// Protocol as text, for people who read faster than they recognise pictures.
+fn protocol(symbol:&str)->Option<(&'static str,&'static str)> {
+    Some(match symbol {
+        "network-server-symbolic"=>("SSH","tf-p-ssh"),
+        "network-transmit-receive-symbolic"=>("SSH","tf-p-jump"),
+        "computer-symbolic"=>("RDP","tf-p-rdp"),
+        "vnc"=>("VNC","tf-p-vnc"),
+        "web-browser-symbolic"=>("WEB","tf-p-web"),
+        "folder-remote-symbolic"=>("SMB","tf-p-smb"),
+        "folder-open-symbolic"=>("SFTP","tf-p-sftp"),
+        "utilities-terminal-symbolic"=>("CMD","tf-p-cmd"),
+        "local"=>("SH","tf-p-sh"),
+        _=>return None,
+    })
+}
+
+// The icon of a connection or tab. "local" and "vnc" share pictures with others.
+// Kind 0 is a picture, 1 plain text and 2 coloured text.
+pub fn connection(symbol:&str,colour:bool,kind:i32)->gtk::Widget {
+    if let Some((text,class))=protocol(symbol).filter(|_|kind>0) {
+        let label=gtk::Label::new(Some(text));
+        label.set_valign(gtk::Align::Center);
+        label.add_css_class("tf-badge");
+        if kind==2 {label.add_css_class(class);}
+        return label.upcast();
+    }
+    let name=match symbol {"local"=>"utilities-terminal-symbolic","vnc"=>"computer-symbolic",_=>symbol};
+    tree(name,colour,symbol=="local").upcast()
+}
+
+#[test]
+fn every_protocol_has_its_own_look() {
+    let all=["network-server-symbolic","network-transmit-receive-symbolic","computer-symbolic","vnc","web-browser-symbolic",
+        "folder-remote-symbolic","folder-open-symbolic","utilities-terminal-symbolic","local"];
+    let looks:std::collections::HashSet<_>=all.iter().map(|s|protocol(s).unwrap().1).collect();
+    assert_eq!(looks.len(),all.len());
+    assert!(protocol("folder-symbolic").is_none() && protocol("dialog-warning-symbolic").is_none());
 }
 
 pub fn window(w:&impl IsA<gtk::Window>) {

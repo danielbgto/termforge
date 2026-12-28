@@ -88,6 +88,28 @@ pub fn title(book: &gtk::Notebook, page: &gtk::Widget) -> Option<gtk::Label> {
     book.tab_label(page)?.first_child()?.next_sibling()?.downcast().ok()
 }
 
+// Where the protocol stands in a tab title that this app made: before the name,
+// after it or not at all.
+pub fn arrange(title: &str, mode: i32) -> String {
+    for kind in ["SSH", "RDP", "VNC", "CMD", "Files"] {
+        let Some(rest) = title.strip_prefix(kind) else { continue };
+        for between in [" · ", " - "] {
+            let Some(name) = rest.strip_prefix(between).filter(|n| !n.is_empty()) else { continue };
+            return match mode { 1 => format!("{name}{between}{kind}"), 2 => name.to_owned(), _ => title.to_owned() };
+        }
+    }
+    title.to_owned()
+}
+
+#[test]
+fn protocol_moves_in_titles() {
+    assert_eq!(arrange("SSH · web 1", 0), "SSH · web 1");
+    assert_eq!(arrange("SSH · web 1", 1), "web 1 · SSH");
+    assert_eq!(arrange("SSH - 192.0.2.1", 2), "192.0.2.1");
+    assert_eq!(arrange("Files · web 1", 1), "web 1 · Files");
+    for text in ["Local", "SSH", "SSH · ", "SSHD · x", "me@host"] { assert_eq!(arrange(text, 2), text); }
+}
+
 // Open the list of tabs. It is the last widget after the tabs.
 pub fn find(book: &gtk::Notebook) {
     let Some(end) = book.action_widget(gtk::PackType::End) else { return };
@@ -105,7 +127,7 @@ pub fn install(book: &gtk::Notebook, extra: Option<&gtk::Button>) {
     body.append(&entry);
     let list = gtk::Box::new(Vertical, 1);
     let scroll = gtk::ScrolledWindow::builder().min_content_width(330)
-        .max_content_height(380).propagate_natural_height(true)
+        .propagate_natural_height(true).propagate_natural_width(true)
         .hscrollbar_policy(gtk::PolicyType::Never).child(&list).build();
     body.append(&scroll);
     let empty = gtk::Label::new(Some("No matching tabs"));
@@ -159,8 +181,9 @@ pub fn install(book: &gtk::Notebook, extra: Option<&gtk::Button>) {
             let text = gtk::Label::new(Some(&title));
             text.set_hexpand(true);
             text.set_xalign(0.);
+            // The list is as wide as its longest title, within reason.
             text.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-            text.set_max_width_chars(40);
+            text.set_max_width_chars(110);
             for class in ["tf-activity", "tf-ended", "tf-partial"] {
                 if label.has_css_class(class) { text.add_css_class(class); }
             }
@@ -178,6 +201,10 @@ pub fn install(book: &gtk::Notebook, extra: Option<&gtk::Button>) {
                 }
             });
             list.append(&button);
+        }
+        if let Some(row) = list.first_child() {
+            let rows = crate::terminal::option("tab_rows").unwrap_or(12);
+            scroll.set_max_content_height((row.measure(Vertical, -1).1 + list.spacing()) * rows);
         }
         entry.set_text("");
         empty.set_visible(list.first_child().is_none());

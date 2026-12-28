@@ -26,6 +26,10 @@ const LOOK:&[Field]=&[
     ("plain_tint","Standard connection colour",0,Choice(&["Theme","Foreground","Background"])),
     ("saved_tint","Saved password colour",0,Choice(&["Theme","Foreground","Background"])),
     ("icon_style","Connection, toolbar and SFTP icons",1,Choice(&["Monochrome","Colourful"])),
+    ("icon_kind","Protocol icons in the list and in tabs",0,Choice(&["Pictures","Text · monochrome","Text · colourful"])),
+    ("tab_proto","Protocol in tab titles, such as SSH",0,Choice(&["Before the name","After the name","Hidden"])),
+    ("tab_fit","Tab width",0,Choice(&["Fixed","Fits the title"])),
+    ("tip_size","Connection pop-up",1,Choice(&["Short","Normal","All details"])),
     ("tree_title","Show tree title",1,Check),
     ("tree_lines","Show tree guides",0,Check),
     ("overlay","Overlay scrolling in connection list",1,Check),
@@ -42,13 +46,14 @@ const LOOK:&[Field]=&[
     ("autohide","Auto-hide Connections panel · show it at the window edge",0,Check),
     ("tab_activity","Colour tab names on new output",1,Check),
     ("compact","Compact connection rows",0,Check),
-    ("tips","Show connection tooltips",1,Check),
-    ("show_details","Show selected connection details",1,Check),
+    ("tips","Show connection pop-ups",1,Check),
+    ("show_details","Show selected connection details below the list",1,Check),
     ("panel_top","Move connection actions to the top",0,Check),
 ];
 const ADVANCED:&[Field]=&[
     ("history_limit","Recent entries this run",30,Number(0,200,5)),
-    ("tab_width","Tab title width in characters",18,Number(8,40,1)),
+    ("tab_width","Tab title width in characters · for fixed tab width",18,Number(8,40,1)),
+    ("tab_rows","Rows in the list of open tabs",12,Number(5,40,1)),
     ("sidebar","Connections panel width in pixels",265,Number(220,700,5)),
     ("hide_single","Hide tab bar for one tab",0,Check),
 ];

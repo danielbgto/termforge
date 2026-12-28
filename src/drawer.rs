@@ -13,6 +13,9 @@ fn within(x:f64,total:f64,strip:f64,right:bool)->bool {
     if right {x>=total-strip} else {x<strip}
 }
 
+// The same range as in Preferences. A part of the tabs always stays visible.
+fn limit(width:f64,total:i32)->i32 {(width.round() as i32).min(total-80).clamp(220,700)}
+
 pub struct Drawer {
     pub over:gtk::Overlay,
     pub button:gtk::ToggleButton,
@@ -24,6 +27,10 @@ pub struct Drawer {
     revealer:gtk::Revealer,
     // Paints behind the panel margins while it covers the tabs.
     sheet:gtk::Box,
+    // Drag this edge to change the width of the hidden panel.
+    grip:gtk::Box,
+    dragging:Cell<bool>,
+    resized:RefCell<Option<Box<dyn Fn(i32)>>>,
     on:Cell<bool>,
     right:Cell<bool>,
     width:Cell<i32>,
@@ -41,9 +48,13 @@ fn cancel(timer:&RefCell<Option<glib::SourceId>>) {
 impl Drawer {
     pub fn new(pane:&gtk::Paned,side:&gtk::Box,list:&gtk::ListView,tabs:&gtk::Notebook)->Rc<Self> {
         let revealer=gtk::Revealer::builder().transition_duration(140).build();
-        let sheet=gtk::Box::new(gtk::Orientation::Vertical,0);
+        let sheet=gtk::Box::new(gtk::Orientation::Horizontal,0);
         for class in ["background","tf-drawer"] {sheet.add_css_class(class);}
         revealer.set_child(Some(&sheet));
+        let grip=gtk::Box::new(gtk::Orientation::Vertical,0);
+        grip.add_css_class("tf-grip");
+        grip.set_cursor_from_name(Some("col-resize"));
+        sheet.append(&grip);
         let over=gtk::Overlay::new();
         over.set_child(Some(pane));
         over.add_overlay(&revealer);
@@ -52,7 +63,7 @@ impl Drawer {
         button.set_focus_on_click(false);
         button.connect_clicked(|b|{let _=b.activate_action("win.sidebar",None);});
         let d=Rc::new_cyclic(|me|Self{over,button,me:me.clone(),pane:pane.clone(),side:side.clone(),
-            list:list.clone(),tabs:tabs.clone(),revealer,sheet,on:Cell::new(false),right:Cell::new(false),
+            list:list.clone(),tabs:tabs.clone(),revealer,sheet,grip,dragging:Cell::new(false),resized:RefCell::default(),on:Cell::new(false),right:Cell::new(false),
             width:Cell::new(265),pointer:Cell::new(None),asked:Cell::new(false),
             opening:RefCell::default(),closing:RefCell::default()});
 
@@ -65,6 +76,31 @@ impl Drawer {
         let me=d.me.clone();
         motion.connect_leave(move |c|if let Some(d)=me.upgrade(){d.moved(None,c.current_event_state());});
         d.over.add_controller(motion);
+
+        let pull=gtk::GestureDrag::new();
+        // From the pointer to the edge, so that the panel does not jump.
+        let gap=Rc::new(Cell::new(0.0));
+        let (me,start)=(d.me.clone(),gap.clone());
+        pull.connect_drag_begin(move |g,x,_|if let Some(d)=me.upgrade(){
+            g.set_state(gtk::EventSequenceState::Claimed);
+            let Some(at)=d.from_edge(x) else {return};
+            start.set(f64::from(d.width.get())-at);
+            d.dragging.set(true);
+            d.grip.add_css_class("tf-held");
+        });
+        let me=d.me.clone();
+        pull.connect_drag_update(move |g,x,_|if let Some(d)=me.upgrade().filter(|d|d.dragging.get()){
+            let Some(at)=g.start_point().and_then(|(from,_)|d.from_edge(from+x)) else {return};
+            let width=limit(at+gap.get(),d.over.width());
+            if d.width.replace(width)!=width {d.sheet.set_size_request(width,-1);}
+        });
+        let me=d.me.clone();
+        pull.connect_end(move |_,_|if let Some(d)=me.upgrade().filter(|d|d.dragging.replace(false)){
+            d.grip.remove_css_class("tf-held");
+            if let Some(save)=d.resized.borrow().as_ref() {save(d.width.get());}
+            d.settle();
+        });
+        d.grip.add_controller(pull);
 
         let keys=gtk::EventControllerKey::new();
         let me=d.me.clone();
@@ -103,6 +139,16 @@ impl Drawer {
         d
     }
 
+    // Called with the new width after the panel was resized by its edge.
+    pub fn on_resized(&self,save:impl Fn(i32)+'static) {self.resized.replace(Some(Box::new(save)));}
+
+    // Distance of a point in the grip from the window edge of the panel.
+    fn from_edge(&self,x:f64)->Option<f64> {
+        let point=gtk::graphene::Point::new(x as f32,0.);
+        let x=f64::from(self.grip.compute_point(&self.over,&point)?.x());
+        Some(if self.right.get() {f64::from(self.over.width())-x} else {x})
+    }
+
     pub fn automatic(&self)->bool {self.on.get()}
 
     pub fn shown(&self)->bool {
@@ -126,15 +172,20 @@ impl Drawer {
                 self.side.set_visible(true);
                 self.revealer.set_reveal_child(false);
                 self.side.set_vexpand(true);
+                self.side.set_hexpand(true);
                 self.sheet.append(&self.side);
                 if self.tabs.n_pages()==0 {self.reveal(false);}
             }
+            // The edge that faces the tabs.
+            if right {self.sheet.reorder_child_after(&self.grip,None::<&gtk::Widget>);}
+            else {self.sheet.reorder_child_after(&self.grip,Some(&self.side));}
             self.sheet.set_size_request(width,-1);
         } else {
             if changed {
                 self.stop();
                 self.revealer.set_reveal_child(false);
                 self.sheet.remove(&self.side);
+                self.side.set_hexpand_set(false);
                 self.pane.set_start_child(Some(&self.side));
             }
             self.pane.set_position(width);
@@ -199,7 +250,7 @@ impl Drawer {
     }
 
     fn needed(&self)->bool {
-        if self.tabs.n_pages()==0 || self.hovered() {return true;}
+        if self.tabs.n_pages()==0 || self.dragging.get() || self.hovered() {return true;}
         self.focus().filter(|w|w.is_ancestor(&self.side)).is_some_and(|w|{
             // Keep it for a search in progress and for an open context menu.
             self.asked.get() || w.is::<gtk::Text>() || w.is::<gtk::Popover>()
@@ -240,6 +291,14 @@ impl Drawer {
         });
         self.closing.replace(Some(id));
     }
+}
+
+#[test]
+fn width_stays_in_range() {
+    assert_eq!(limit(300.4,1200),300);
+    assert_eq!(limit(40.,1200),220);
+    assert_eq!(limit(2000.,1200),700);
+    assert_eq!(limit(650.,600),520);
 }
 
 #[test]

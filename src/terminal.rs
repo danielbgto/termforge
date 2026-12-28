@@ -361,13 +361,21 @@ impl Leaf {
         let current=crate::foreground::current(pid);
         if self.detected.borrow().as_ref()!=current.as_ref() {
             self.detected.replace(current.clone());
-            let title=current.as_ref().map(crate::foreground::caption)
-                .unwrap_or_else(||self.spec.title.clone());
+            let title=self.caption();
             self.label.set_text(&title);
             self.label.set_tooltip_text(Some(&title));
             if let Some(ws)=self.owner.upgrade(){ws.refresh_tab();}
         }
         current
+    }
+
+    // The title for tab and pane. A title that the user wrote stays as it is.
+    fn caption(&self)->String {
+        let mode=option("tab_proto").unwrap_or(0);
+        if let Some(r)=self.detected.borrow().as_ref() {return crate::tab_nav::arrange(&crate::foreground::caption(r),mode);}
+        let title=&self.spec.title;
+        if self.spec.remote.as_ref().is_some_and(|r|&r.profile.title==title) {return title.clone();}
+        crate::tab_nav::arrange(title,mode)
     }
 
     fn update_state(&self,state:State) {
@@ -406,7 +414,7 @@ impl Leaf {
         if let Some(d)=&self.embed {d.stop();}
         self.update_state(State::Ended);
         self.rec.set_visible(false);
-        let text=format!("{} · {reason}",self.spec.title);
+        let text=format!("{} · {reason}",self.caption());
         self.label.set_text(&text);
         self.label.set_tooltip_text(Some(&text));
         self.retry.set_visible(true);
@@ -499,8 +507,9 @@ impl Leaf {
                         if p.spec.icon=="local" {p.local_pid.set(pid.0);}
                         p.started.set(Some(std::time::Instant::now()));
                         p.update_state(State::Running);
-                        p.label.set_text(&p.spec.title);
-                        p.label.set_tooltip_text(Some(&p.spec.title));
+                        let title=p.caption();
+                        p.label.set_text(&title);
+                        p.label.set_tooltip_text(Some(&title));
                     }
                     Err(e)=>p.ended(&e.to_string()),
                 }
@@ -587,7 +596,7 @@ impl Workspace {
         let (Some(tabs),Some(page))=(self.book(),self.page.upgrade()) else {return};
         let Some(tab)=tabs.tab_label(&page) else {return};
         let detected=leaf.detected.borrow();
-        let title=detected.as_ref().map(crate::foreground::caption).unwrap_or_else(||leaf.spec.title.clone());
+        let title=leaf.caption();
         set_tab_icon(&tab,detected.as_ref().map(ssh_icon).unwrap_or(leaf.spec.icon));
         let Some(label)=tab.first_child().and_then(|c|c.next_sibling()).and_then(|c|c.downcast::<gtk::Label>().ok()) else {return};
         let panes=self.leaves.borrow();
@@ -597,6 +606,7 @@ impl Workspace {
         label.remove_css_class("tf-ended");
         label.remove_css_class("tf-partial");
         label.set_text(&title);
+        PREFS.with(|p|if let Some(c)=p.borrow().as_ref() {fit(&label,c);});
         let hint=if ended==0 {title.clone()}
             else if ended==panes.len() {
                 label.add_css_class("tf-ended");
@@ -1002,6 +1012,14 @@ fn register(t:&vte4::Terminal) {
 }
 pub fn configure(c:&crate::prefs::Settings) {
     PREFS.with(|p|{p.replace(Some(c.clone()));});
+    for p in leaves() {
+        if p.state.get()==State::Running {
+            let title=p.caption();
+            p.label.set_text(&title);
+            p.label.set_tooltip_text(Some(&title));
+        }
+        if let Some(ws)=p.owner.upgrade() {ws.refresh_tab();}
+    }
     LIVE.with(|v|for w in v.borrow().iter() {if let Some(t)=w.upgrade(){style(&t,c);}});
 }
 pub fn preferred_shell(index:i32)->String {
@@ -1018,13 +1036,29 @@ fn set_tab_icon(tab:&gtk::Widget,symbol:&str) {
     slot.append(&tab_image(symbol));
 }
 
-pub fn tab_image(symbol:&str)->gtk::Image {
-    let colour=PREFS.with(|p|p.borrow().as_ref().is_some_and(|s|s.on("icon_style")));
-    let local=symbol=="local";
-    let name=if local {"utilities-terminal-symbolic"} else {symbol};
-    let img=crate::icons::tree(name,colour,local);
-    img.set_pixel_size(16);
-    img
+pub fn option(key:&str)->Option<i32> {PREFS.with(|p|p.borrow().as_ref().map(|s|s.get(key)))}
+
+pub fn tab_image(symbol:&str)->gtk::Widget {
+    let icon=crate::icons::connection(symbol,option("icon_style")==Some(1),option("icon_kind").unwrap_or(0));
+    if let Some(img)=icon.downcast_ref::<gtk::Image>() {img.set_pixel_size(16);}
+    icon
+}
+
+// Give a tab the fixed width, or the width of its title. Tabs that do not fit
+// scroll, so only very long titles are cut.
+const LONGEST:i32=60;
+fn fit(label:&gtk::Label,c:&crate::prefs::Settings) {
+    let own=c.on("tab_fit");
+    if own && label.text().chars().count()<=LONGEST as usize {
+        label.set_ellipsize(gtk::pango::EllipsizeMode::None);
+        label.set_width_chars(-1);
+        label.set_max_width_chars(-1);
+        return;
+    }
+    let width=if own {LONGEST} else {c.get("tab_width")};
+    label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    label.set_width_chars(width);
+    label.set_max_width_chars(width);
 }
 
 pub fn tab_style(tabs:&gtk::Notebook) {
@@ -1040,8 +1074,13 @@ pub fn tab_style(tabs:&gtk::Notebook) {
             set_tab_icon(&header,slot.widget_name().as_str());
             if let Some(label)=slot.next_sibling().and_then(|w|w.downcast::<gtk::Label>().ok()) {
                 c.1.label(&label,"tabs",None);
-                label.set_width_chars(c.get("tab_width"));
-                label.set_max_width_chars(c.get("tab_width"));
+                // Terminals write their own titles. This one belongs to a file tab.
+                if !page.has_css_class("termforge-terminal") && !page.has_css_class("termforge-web") {
+                    let title=crate::tab_nav::arrange(&label.widget_name(),c.get("tab_proto"));
+                    label.set_text(&title);
+                    label.set_tooltip_text(Some(&title));
+                }
+                fit(&label,c);
                 if !c.on("tab_activity") {label.remove_css_class("tf-activity");}
             }
         }

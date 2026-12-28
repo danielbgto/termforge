@@ -249,7 +249,8 @@ impl Ui {
                 None if closed=>"folder-symbolic",
                 None=>"folder-open-symbolic",
                 Some(r) if r.target.starts_with("smb://")=>"folder-remote-symbolic",
-                Some(r) if r.target.starts_with("vnc:")=>"computer-symbolic",
+                Some(r) if r.target.starts_with("vnc:")=>"vnc",
+                Some(r) if r.target=="local-shell:"=>"local",
                 Some(r) if r.web_url().is_some()=>"web-browser-symbolic",
                 Some(r) if r.rdp.is_some()=>"computer-symbolic",
                 Some(r) if r.target.starts_with("asbru:")=>"dialog-warning-symbolic",
@@ -283,8 +284,9 @@ impl Ui {
             if folder && !flat {
                 line.append(&gtk::Image::from_icon_name(if closed {"pan-end-symbolic"} else {"pan-down-symbolic"}));
             } else if !flat {line.set_margin_start(line.margin_start()+22);}
-            let local=x.remote.as_ref().is_some_and(|r|r.target=="local-shell:");
-            line.append(&icons::tree(icon,options.on("icon_style"),local));
+            // Folders keep their picture: open and closed look different.
+            let kind=if folder {0} else {options.get("icon_kind")};
+            line.append(&icons::connection(icon,options.on("icon_style"),kind));
             let name=if flat {index.paths[i].clone()} else {x.name.clone()};
             let label=gtk::Label::new(Some(&name));
             label.set_xalign(0.0);
@@ -299,10 +301,10 @@ impl Ui {
             if x.favorite {line.append(&gtk::Image::from_icon_name("starred-symbolic"));}
             if options.on("tips") {
                 let tip=match &x.remote {
-                    Some(r)=>tip::connection(&x.name,r),
+                    Some(r)=>tip::connection(&x.name,r,&index.paths[i],options.get("tip_size")),
                     None=>tip::folder(&x.name,&index.paths[i]),
                 };
-                line.set_tooltip_markup(Some(&tip));
+                tip::attach(&line,tip);
             }
             line.set_widget_name(&format!("tf-item-{i}"));
             row.set_child(Some(&line));
@@ -344,7 +346,7 @@ impl Ui {
         let text=match self.selected() {
             Some(Item{remote:Some(r),..})=>{
                 let mut summary=if r.custom() || r.rdp.is_some() {r.title()} else {format!("SSH · {}",r.title())};
-                if !r.jump.is_empty() {summary.push_str(&format!("\nVia {}",r.jump));}
+                if !r.jump.is_empty() {summary.push_str(&format!(" · via {}",r.jump));}
                 summary
             },
             Some(x)=>format!("Folder · {}",x.name),
@@ -957,6 +959,18 @@ fn build(app: &gtk::Application) {
             button.tf-attach, button.tf-attach label, button.tf-attach image {color: #3b8eea; opacity: 1;}
             notebook.tf-drop {outline: 3px solid #3b8eea; outline-offset: -3px;}
             .tf-drawer {border-left: 1px solid alpha(currentColor,0.3); border-right: 1px solid alpha(currentColor,0.3);}
+            .tf-grip {min-width: 7px;}
+            .tf-grip:hover, .tf-grip.tf-held {background: alpha(currentColor,0.25);}
+            label.tf-badge {font-size: 7.5pt; font-weight: bold; min-width: 27px; padding: 0 3px; border-radius: 4px; border: 1px solid alpha(currentColor,0.45);}
+            label.tf-badge.tf-p-ssh {background: #25784f; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-jump {background: #1d7480; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-rdp {background: #2b6cb8; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-vnc {background: #a34f1c; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-web {background: #4a5fc4; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-smb {background: #7f6212; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-sftp {background: #99581a; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-cmd {background: #7a4fc0; color: #ffffff; border-color: transparent;}
+            label.tf-badge.tf-p-sh {background: #55606e; color: #ffffff; border-color: transparent;}
             label.tf-ended {color: #ef5964; font-weight: bold;}
             label.tf-partial {color: #e29a32; font-weight: bold;}
             button.tf-file-button {padding-left: 7px; padding-right: 7px;}
@@ -1078,7 +1092,8 @@ fn build(app: &gtk::Application) {
     ui.details.set_xalign(0.0);
     ui.details.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     ui.details.set_max_width_chars(28);
-    ui.details.set_lines(2);
+    // Always one line high. A second line would move the list while selecting.
+    ui.details.set_single_line_mode(true);
     ui.details.add_css_class("dim-label");
     side.append(&ui.details);
     pane.set_start_child(Some(&side));
@@ -1214,6 +1229,10 @@ fn build(app: &gtk::Application) {
     let shortcuts:Vec<prefs::Shortcut>=sections.iter()
         .flat_map(|&(menu,items)|items.iter().map(move |&(id,label,key)|(menu.trim_start_matches('_'),id,label,key))).collect();
     tab_nav::defaults(shortcuts.iter().map(|&(_,id,_,key)|(id,key)).collect());
+    let owner=Rc::downgrade(&ui);
+    drawer.on_resized(move |width|if let Some(ui)=owner.upgrade() {
+        if let Err(e)=ui.db.execute("INSERT OR REPLACE INTO preferences(key,value) VALUES('sidebar',?1)",[width]) {ui.note.set_text(&e.to_string());}
+    });
     let desktop=prefs::Desktop::new(ui.clone(),&pane,&side,&manage,&strip,&status,drawer,shortcuts);
     colors.connect(&win,&desktop);
     keep(&tools,colors);
@@ -1451,6 +1470,7 @@ fn add_tab(tabs: &gtk::Notebook, page: &gtk::Box, title: &str) {
     label.set_max_width_chars(24);
     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     label.set_tooltip_text(Some(title));
+    label.set_widget_name(title);
     let slot=gtk::Box::new(Horizontal,0);
     slot.set_widget_name(if page.has_css_class("termforge-terminal") {"local"} else if page.has_css_class("termforge-web") {"web-browser-symbolic"} else {"folder-open-symbolic"});
     header.append(&slot);

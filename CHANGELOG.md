@@ -3,6 +3,21 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.31.6 · 2026-12-28
+
+- Tabs can be as wide as their title.
+- Connections and tabs can show the protocol as text, such as SSH or RDP, in one colour
+  or colourful.
+- The protocol in tab titles can stand before the name, after it, or be hidden. Titles
+  that you wrote yourself do not change.
+- The pop-up of a connection is wide enough for long lines and can show fewer or more
+  details. The list of open tabs fits the longest title, and its number of rows can be set.
+- The details below the connection list always take one line. The list no longer moves
+  when you select a connection.
+- The Connections panel can also be resized while it hides automatically. Drag its edge.
+- Updated the library for the tray icon (zbus 5.19.1), which had a security notice
+  (RUSTSEC-2026-0724).
+
 ## 0.31.5 · 2026-12-26
 
 - Progress lines, such as those of dnf, no longer flicker or disappear with
