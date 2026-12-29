@@ -86,6 +86,11 @@ def forget(meta,path,index,digest):
             os.replace(name,path)
         finally: name.unlink(missing_ok=True)
 
+def doubtful(path):
+    """The recorder could not write everything. It leaves this mark next to the log."""
+    base=path.with_suffix("") if path.suffix==".gz" else path
+    return base.with_suffix(".error").exists()
+
 def export(root,entries):
     """Write the ZIP under a temporary name. Only a complete one gets its name."""
     import tempfile
@@ -97,10 +102,16 @@ def export(root,entries):
             with zipfile.ZipFile(raw,"w",zipfile.ZIP_DEFLATED) as archive:
                 for path,inside in entries:
                     try:
+                        # Python reads an empty file as an empty archive.
+                        if path.suffix==".gz" and not path.stat().st_size: raise EOFError("the file is empty")
                         with stream(path) as src,archive.open(inside,"w") as dst:
                             shutil.copyfileobj(src,dst)
                     except (OSError,EOFError,zlib.error) as e:
                         raise ValueError(f"Export stopped. {inside} cannot be read ({e}). No ZIP was saved.") from e
+                marked=[inside for path,inside in entries if doubtful(path)]
+                if marked:
+                    archive.writestr("INCOMPLETE.txt","TermForge could not write everything while it recorded these sessions.\n"
+                        "Output or commands may be missing:\n\n"+"\n".join(marked)+"\n")
             raw.flush()
             os.fsync(raw.fileno())
         try: os.link(part,dest)
@@ -179,12 +190,15 @@ def query(root,q):
                             break
                     else: continue
             if action=="export": entries.append((path,str(meta.relative_to(root).with_suffix(".log"))))
+            if doubtful(path): label+=" · may be incomplete"
             rows.append(dict(session=session,title=label,date=m["start"],body=sample))
             if action=="list" and len(rows)>600: break
         if action=="delete": raise ValueError("Entry no longer available")
         if action=="export":
             if not entries: return {"message":"No matching transcripts"}
-            return {"message":f"Exported {len(rows)} full transcripts to {export(root,entries)}"}
+            marked=sum(doubtful(path) for path,_ in entries)
+            note=f". {marked} may be incomplete, see INCOMPLETE.txt in the ZIP" if marked else ""
+            return {"message":f"Exported {len(rows)} transcripts to {export(root,entries)}{note}"}
     return {"rows":sorted(rows,key=newest,reverse=True)[:600],"more":len(rows)>600}
 
 if __name__=="__main__":

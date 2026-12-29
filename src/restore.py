@@ -48,6 +48,34 @@ def structure(data):
         result.append((row,signature))
     return result
 
+def plain(settings):
+    """A profile without what a backup never carries over, to compare two of them."""
+    try: obj=json.loads(settings)
+    except ValueError: return None
+    if not isinstance(obj,dict): return None
+    def clean(d): return {k:clean(v) if isinstance(v,dict) else v for k,v in d.items()
+                          if k not in ('hop_keys','startup','review') and v not in (None,False,'',0,[],{})}
+    return {k:v for k,v in clean(obj).items() if v!={}}
+
+def twins(rows,data):
+    """Rows by address. Several connections can share folder, name, address and login."""
+    settings=dict(data['profiles'])
+    out={}
+    for row,sig in rows:
+        out.setdefault(sig,[]).append((row[0],plain(settings.get(row[0],'{}'))))
+    return out
+
+def counterpart(sig,ident,incoming,existing):
+    """The saved row for an incoming one. None if it is not clear which one it is."""
+    saved=existing[sig]
+    if sig[1] is None: return saved[-1][0]
+    mine=dict(incoming[sig])[ident]
+    same=[i for i,p in saved if p==mine]
+    if same: return same[0]
+    # A single connection may have been edited since the backup. It is still the one.
+    alike=all(p==mine for _,p in incoming[sig])
+    return saved[0][0] if len(saved)==1 and alike else None
+
 def validate(data):
     ids=set()
     for i,p,n,t,port,f in data['items']:
@@ -113,8 +141,9 @@ def process(path,source,request):
         db.execute('BEGIN IMMEDIATE' if request else 'BEGIN')
         live=read(db)
         token=hashlib.sha256(json.dumps([data,live],separators=(',',':')).encode()).hexdigest()
-        existing={sig:r[0] for r,sig in structure(live)}
+        existing=twins(structure(live),live)
         incoming=structure(data)
+        group=twins(incoming,data)
         profiles={}
         for i,s in data['profiles']:
             obj=json.loads(s)
@@ -153,7 +182,7 @@ def process(path,source,request):
         require((sessions or global_opts) and (not sessions or incoming) and (not global_opts or settings))
         require(not replace or (sessions and request.get('confirmed') is True),'Confirm replacement first.')
         backup=snapshot(path)
-        added=skipped=0
+        added=skipped=unclear=0
         if sessions:
             if replace:
                 db.execute('DELETE FROM clusters')
@@ -165,7 +194,7 @@ def process(path,source,request):
                 i,parent,name,target,port,fav=row
                 if sig in existing:
                     if target is not None: skipped+=1
-                    mapping[i]=existing[sig]
+                    mapping[i]=counterpart(sig,i,group,existing)
                     continue
                 new=db.execute('INSERT INTO items(parent,name,target,port,favorite) VALUES(?,?,?,?,?)',
                     (mapping[parent] if parent is not None else None,name,target,port,fav)).lastrowid
@@ -180,7 +209,8 @@ def process(path,source,request):
                 if not db.execute("SELECT id FROM clusters WHERE name=?",(name,)).fetchone():
                     cluster_map[key]=db.execute("INSERT INTO clusters(name) VALUES(?)",(name,)).lastrowid
             for key,item in data['members']:
-                if key in cluster_map:
+                if key in cluster_map and mapping[item] is None: unclear+=1
+                elif key in cluster_map:
                     # Two saved copies of one connection can map to the same row.
                     db.execute("INSERT OR IGNORE INTO cluster_members VALUES(?,?)",(cluster_map[key],mapping[item]))
             # Only newly inserted rows may receive options. Never rewrite a merged profile.
@@ -196,7 +226,7 @@ def process(path,source,request):
                 if n=='local' and i is None: db.execute("INSERT OR REPLACE INTO session_zoom VALUES('local',NULL,?)",(z,))
         require(not db.execute('PRAGMA foreign_key_check').fetchone(),'Integrity check failed. Import rolled back.')
         db.commit()
-        return dict(backup=backup,added=added,skipped=skipped)
+        return dict(backup=backup,added=added,skipped=skipped,unclear=unclear)
     finally:
         db.close()
 

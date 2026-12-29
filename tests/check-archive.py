@@ -89,3 +89,29 @@ with tempfile.TemporaryDirectory() as work:
         assert result.returncode==1 and bad in result.stderr, result.stderr
     assert len(request(**{"from":"2026-01-02","to":"2026-01-02"})["rows"])==1
 print("Export of a damaged log, command order within one second and date forms passed.")
+
+# A recording that reported a write error is exported, but never as a complete one.
+with tempfile.TemporaryDirectory() as work:
+    root=Path(work)
+    folder=root/'Demo'
+    folder.mkdir(mode=0o700)
+    def make(day,ext,data):
+        base=folder/(f"2026-01-{day}_113300-"+str(uuid.uuid4()))
+        base.with_suffix(".meta").write_text(json.dumps(dict(format="termforge-1",start=f"2026-01-{day} 11:33:00",title="Demo",host="demo@lab")))
+        Path(str(base)+ext).write_bytes(data)
+        return base
+    make("02",".log",b"good")
+    assert "incomplete" not in request("export")["message"]
+    next(root.glob("*.zip")).unlink()
+    bad=[make("03",".log",b"partial"),make("04",".log.gz",gzip.compress(b"partial"))]
+    for base in bad: base.with_suffix(".error").touch()
+    message=request("export")["message"]
+    assert "Exported 3 transcripts" in message and "2 may be incomplete" in message,message
+    with zipfile.ZipFile(next(root.glob("*.zip"))) as archive:
+        text=archive.read("INCOMPLETE.txt").decode()
+        assert all(b.name in text for b in bad) and text.count(".log")==2 and len(archive.namelist())==4,text
+    assert sorted("incomplete" in r["title"] for r in request()["rows"])==[False,True,True]
+    make("05",".log.gz",b"")
+    result=subprocess.run([sys.executable,"-I","-c",src],input=json.dumps(dict(action="export",root=str(root))),capture_output=True,text=True,timeout=10)
+    assert result.returncode==1 and "the file is empty" in result.stderr,result.stderr
+print("Export marks recordings that may be incomplete.")

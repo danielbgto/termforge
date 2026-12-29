@@ -31,16 +31,21 @@ def flag(row,*names):
 def normal(path):
     return tuple(s.casefold() for s in path)
 
+# The most hosts of one SSH config, and the text for a config that OpenSSH refuses.
+HOSTS=2000
+REFUSED="OpenSSH reports: "
+
 def ssh_login(value):
-    # Literal account or one DOMAIN\account pair. Host validation stays separate.
-    return re.fullmatch(r"(?:[a-zA-Z0-9_.][a-zA-Z0-9_.-]*\\)?[a-zA-Z0-9_.][a-zA-Z0-9_.-]*",value)
+    # Same as session.rs and tunnel.py: an account, DOMAIN\account or account@domain.
+    # Host validation stays separate.
+    return re.fullmatch(r"[a-zA-Z0-9_.][a-zA-Z0-9_.-]*(?:[@\\][a-zA-Z0-9_.][a-zA-Z0-9_.-]*)?",value)
 
 def connection(r):
     host=field(r,"ip","host","hostname","address")
     key_auth=field(r,"auth type","auth_type").lower() in {"publickey","public key","key"}
     user=field(r,"passphrase user","user","username") if key_auth else field(r,"user","username")
     if "@" in host:
-        login,host=host.split("@",1)
+        login,host=host.rsplit("@",1)
         if user and login!=user:
             raise ValueError()
         user=login
@@ -146,7 +151,7 @@ def route(row, defaults=None):
     user=val("jumpuser","jumphostuser","jumpusername","jumphostusername")
     port=val("jumpport","jumphostport")
     if "@" in jump:
-        user,jump=jump.split("@",1)
+        user,jump=jump.rsplit("@",1)
     if ":" in jump:
         jump,port=jump.split(":",1)
         if not port:
@@ -174,7 +179,7 @@ def destination(row,proto,defaults=None):
         if not host.lower().startswith(proto.lower()+"://"):
             raise ValueError("Address scheme does not match protocol")
         host=host.split("://",1)[1].removesuffix("/")
-    inline=re.fullmatch(r"((?:[a-zA-Z0-9._-]+@)?(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])):([0-9]{1,5})",host)
+    inline=re.fullmatch(r"((?:[a-zA-Z0-9._-]+@){0,2}(?:[a-zA-Z0-9._-]+|\[[0-9a-fA-F:]+\])):([0-9]{1,5})",host)
     if inline:
         host,port=inline.groups()
         if field(row,"port") and field(row,"port")!=port:
@@ -439,6 +444,7 @@ def ssh_config(source):
     if not main.is_file():
         raise Invalid("There is no file "+str(main)+".\n\nThis import copies the hosts from the OpenSSH config of your account. You do not need that file for connections that you create in TermForge.")
     aliases={}
+    more=set()
     bad=[]
     seen=[]
     texts=[]
@@ -470,8 +476,12 @@ def ssh_config(source):
                     if any(c in name for c in "*?!"): continue
                     if not ALIAS.fullmatch(name) or len(name)>255:
                         bad.append((name,"TermForge cannot open this alias")); continue
-                    if name not in aliases and len(aliases)<2000: aliases[name]=group
+                    if name in aliases: continue
+                    if len(aliases)<HOSTS: aliases[name]=group
+                    else: more.add(name)
     read(main,0)
+    if more:
+        bad.append((f"{len(more)} more hosts",f"TermForge lists the first {HOSTS}. Import the rest from a smaller file"))
     if not aliases and not bad:
         raise Invalid("No Host entries found in "+str(main)+". Patterns such as Host * are not listed.")
     def resolve(alias):
@@ -485,7 +495,7 @@ def ssh_config(source):
         if out.returncode:
             # OpenSSH refuses the whole file, so connecting would fail as well.
             line=next((l.strip() for l in out.stderr.splitlines() if l.strip()),"")
-            return ("OpenSSH reports: "+line)[:200] if line else ""
+            return (REFUSED+line)[:200] if line else ""
         v={}
         for line in out.stdout.splitlines():
             k,_,val=line.partition(" ")
@@ -694,7 +704,7 @@ def configure_moba(env,options):
         if proto=="RDP" and login.startswith("[") and login.endswith("]"):
             row["user"]=labels.get(login,"").strip()
             tags.append("label mapped" if row["user"] else "label left for manual login")
-        elif not login and (ssh if proto=="SSH" else rdp):
+        elif not login and (ssh if proto=="SSH" else rdp) and not (proto=="SSH" and "@" in row.get("ip","")):
             row["user"]=ssh if proto=="SSH" else rdp
             tags.append("default login")
         if jump and row.get("jump ip"):
@@ -858,12 +868,15 @@ def plan(env, db, defaults,mode="convert",meta=None):
                 continue
             if login is not None and meta is not None and originals[parent,name] in desktops:
                 meta[path]=desktops[originals[parent,name]]
+            broken=False
             if mode=="sshconfig" and meta is not None and env[originals[parent,name]]["detail"]:
-                meta[path]=([env[originals[parent,name]]["detail"]],"")
+                detail=env[originals[parent,name]]["detail"]
+                broken=detail.startswith(REFUSED)
+                meta[path]=([detail],"")
             if mode=="moba" and meta is not None:
                 source=env[originals[parent,name]]
                 meta[path]=(source.get("_changes",[]),source.get("_approved",""))
-            kind="extracted" if reason else "review" if (target,port,login,jump) in endpoints else "host"
+            kind="extracted" if reason else "review" if broken or (target,port,login,jump) in endpoints else "host"
             if target.startswith("cmd:"): kind="command"
             endpoints.add((target,port,login,jump))
             nodes.append((path,kind,replace,name,target,port,fav,desc,key,login,jump))
@@ -899,7 +912,8 @@ def show(nodes,bad,signature,meta=None):
                     hint+=" · "+change
             if kind=="extracted": hint+=" · verify extracted fields"
             if key: hint+=" · key path"
-            if kind=="review": hint+=" · repeated destination · tick to keep this name too"
+            if REFUSED in hint: hint+=" · cannot connect until this is fixed"
+            elif kind=="review": hint+=" · repeated destination · tick to keep this name too"
         if kind!="folder" and old: hint+=" · replaces disabled shortcut"
         print(kind,idx,len(path)-1,name,hint,sep="\t")
     for name,why in bad:

@@ -146,3 +146,56 @@ with tempfile.TemporaryDirectory() as tmp:
     assert db.execute("SELECT c.name,m.item FROM clusters c JOIN cluster_members m ON m.cluster=c.id").fetchall()==[('Twins',2)]
     assert db.execute("SELECT id,name FROM items ORDER BY id").fetchall()==[(1,'SSH'),(2,'box'),(3,'keep')]
 print("Merge of repeated connections into one cluster member passed.")
+
+# Two connections that differ only in their profile. A merge must link the cluster
+# to the right one, or to none if that is not clear. It must never guess.
+def merged(saved,backup,members):
+    global live,source,db
+    with tempfile.TemporaryDirectory() as tmp:
+        path=Path(tmp)
+        live=path/'connections.sqlite3'
+        source=path/'backup.sqlite3'
+        db=sqlite3.connect(live)
+        db.executescript(schema)
+        def fill(con,profiles,first):
+            con.execute("INSERT INTO items VALUES(1,NULL,'SSH',NULL,NULL,0)")
+            for i,p in enumerate(profiles,first):
+                con.execute("INSERT INTO items VALUES(?,1,'box','host',22,0)",(i,))
+                con.execute("INSERT INTO routes VALUES(?,NULL,'gw')",(i,))
+                con.execute("INSERT INTO profiles VALUES(?,?)",(i,json.dumps(p)))
+        fill(db,saved,10)
+        db.commit()
+        seed=sqlite3.connect(path/'seed')
+        seed.executescript(schema)
+        fill(seed,backup,20)
+        seed.execute("INSERT INTO clusters VALUES(5,'Team')")
+        seed.executemany("INSERT INTO cluster_members VALUES(5,?)",[(20+m,) for m in members])
+        seed.commit()
+        seed.close()
+        out=sqlite3.connect(source)
+        out.executescript(schema)
+        out.execute('ATTACH DATABASE ? AS src',(str(path/'seed'),))
+        out.execute('BEGIN')
+        out.execute('PRAGMA defer_foreign_keys=ON')
+        out.execute(sql['ITEMS'],(1,))
+        for stmt in sql['SESSIONS'].split(';'):
+            if stmt.strip():out.execute(stmt)
+        out.commit()
+        out.close()
+        result=invoke(request(g=False))
+        assert result['added']==0 and result['skipped']==len(backup),result
+        got=[json.loads(p)['title'] for p, in db.execute("SELECT settings FROM cluster_members m JOIN profiles p ON p.item=m.item ORDER BY m.item")]
+        db.close()
+        return got,result['unclear']
+day,night,edited=dict(title='Day'),dict(title='Night',tunnel_only=True),dict(title='Edited')
+for order in ([day,night],[night,day]):
+    assert merged(order,[day,night],[0])==(['Day'],0)
+    assert merged(order,[day,night],[1])==(['Night'],0)
+    assert merged(order,[night,day],[1])==(['Day'],0)
+# Fields that a backup leaves out, or that are off, make no difference.
+assert merged([dict(day,startup=True,compression=False),night],[day,night],[0])==(['Day'],0)
+# One connection on each side is the same one, also after an edit.
+assert merged([edited],[day],[0])==(['Edited'],0)
+assert merged([edited,night],[day,night],[0,1])==(['Night'],1)
+assert merged([night],[day,night],[0,1])==(['Night'],1)
+print("Merge links clusters to the right one of several similar connections.")

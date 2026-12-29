@@ -75,3 +75,17 @@ monitor=effective(["-S",path,"-o","ControlMaster=no","-o","BatchMode=yes","-o","
 assert monitor["controlpath"]==path and monitor["proxycommand"]=="/usr/bin/false"
 assert monitor["batchmode"] in ("true","yes")
 print("OpenSSH private socket and monitor fallback configuration passed.")
+
+# Mount names with spaces, read by the same awk program as on the server.
+import re
+line=next(l for l in (src/"monitor.sh").read_text().splitlines() if "df -lP" in l)
+program=re.search(r"awk '(NR>1.*?)'\)",line).group(1)
+table="""Filesystem 1024-blocks Used Available Capacity Mounted on
+/dev/sda1 100 10 90 10% /media/Data Disk
+/dev/sdb1 100 80 20 80% /media/Data  Archive
+//nas/my share 100 5 95 5% /mnt/100% full
+/dev/sdc1 100 50 50 50% /
+"""
+shown=subprocess.check_output(["awk",program],input=table,text=True)
+assert shown=="/media/Data Disk 10%  /media/Data  Archive 80%  /mnt/100% full 5%  / 50%  ",shown
+print("Disk names with spaces passed.")

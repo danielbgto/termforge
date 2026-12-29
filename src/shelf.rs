@@ -33,7 +33,7 @@ mod imp {
         // Show the line of the current tab at the next layout.
         pub follow:Cell<bool>,
         pub height:Cell<i32>,
-        told:Cell<(i32,i32)>,
+        pub told:Cell<(i32,i32)>,
         pub spots:RefCell<Vec<(i32,i32,i32)>>,
         pub changed:RefCell<Option<Box<dyn Fn()>>>,
     }
@@ -99,6 +99,12 @@ struct Tab {
     // The theme sees the same parts as in a notebook.
     outer:gtk::Box,
     slot:gtk::Box,
+    // Follows the icon of the original, as long as this tab exists.
+    icon:gtk::Box,
+    watch:Option<glib::SignalHandlerId>,
+}
+impl Drop for Tab {
+    fn drop(&mut self) {if let Some(id)=self.watch.take() {self.icon.disconnect(id);}}
 }
 pub struct Shelf {
     // Holds this bar and the notebook, and owns this value. A strong reference
@@ -212,7 +218,11 @@ impl Shelf {
         self.header.add_css_class(if bottom {"bottom"} else {"top"});
         // The last choice has no limit.
         let most=if lines>=LIMITS {0} else {lines+1};
-        if self.lines.imp().most.replace(most)!=most {self.lines.layout_changed();}
+        if self.lines.imp().most.replace(most)!=most {
+            // The arrows depend on the limit as well. Let the next layout report again.
+            self.lines.imp().told.set((-1,-1));
+            self.lines.layout_changed();
+        }
         self.sync(true);
     }
 
@@ -306,12 +316,12 @@ impl Shelf {
             if let Some(book)=detach::home(&page) {crate::close_tab(&book,&page,true);}
         });
         let (me,weak)=(self.me.clone(),page.downgrade());
-        icon.connect_notify_local(Some("name"),move |_,_|{
+        let watch=icon.connect_notify_local(Some("name"),move |_,_|{
             let (Some(s),Some(page))=(me.upgrade(),weak.upgrade()) else {return};
             let tabs=s.tabs.borrow();
             if let Some(t)=tabs.iter().find(|t|t.page.upgrade().as_ref()==Some(&page)) {t.paint();}
         });
-        Some(Tab{page:page.downgrade(),outer,slot})
+        Some(Tab{page:page.downgrade(),outer,slot,icon,watch:Some(watch)})
     }
 
     fn visible(&self)->Vec<(gtk::Widget,gtk::Widget)> {

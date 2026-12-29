@@ -71,7 +71,7 @@ while : ; do
     fi
     if enabled 8; then uptime=$(awk -v n="$7" 'BEGIN{printf "Uptime %dd %dh %dm",n/86400,n/3600%24,n/60%60}'); fi
     if enabled 16; then users=$(who 2>/dev/null | awk '!seen[$1]++ && n++<10 {s=s" "$1} END{print "Users" (s?s:" —")}'); fi
-    if enabled 32; then disks=$(df -lP -x tmpfs -x devtmpfs -x squashfs 2>/dev/null | awk 'NR>1 && NR<18 {printf "%s %s  ",$6,$5}'); fi
+    if enabled 32; then disks=$(df -lP -x tmpfs -x devtmpfs -x squashfs 2>/dev/null | awk 'NR>1 && NR<18 && match($0,/ [0-9]+% +\//) {s=substr($0,RSTART+1,RLENGTH-1);split(s,p," ");printf "%s %s  ",substr($0,RSTART+RLENGTH-1),p[1]}'); fi
     printf 'TF18\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host" "$cpu" "$ram" "$net" "$uptime" "$users" "$disks" || exit
     last=$1; idle=$2; rx=$5; tx=$6; up=$7
     sleep "$delay"

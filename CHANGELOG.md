@@ -3,6 +3,20 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.31.8 · 2026-12-29
+
+- Merging a backup links a cluster to the right connection when several have the same
+  name, address and login but different settings. If it is not clear which one is meant,
+  the cluster member is left out and the result says so.
+- Recordings that reported a write error are marked in the list and in the export. The
+  ZIP then contains INCOMPLETE.txt. An empty compressed recording stops the export.
+- The Ásbrú and MobaXterm import accepts logins of the form account@domain for SSH and
+  jump hosts, like the rest of the app.
+- The SSH config import says how many hosts it left out above 2,000. Hosts of a config
+  that OpenSSH refuses are not selected at first.
+- The disk display shows mount names with spaces in full.
+- The arrows for more lines of tabs appear at once when you lower the number of lines.
+
 ## 0.31.7 · 2026-12-28
 
 - Tabs can take several lines: up to two, up to three, or as many as needed. Dragging,

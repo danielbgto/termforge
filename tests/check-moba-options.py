@@ -42,3 +42,25 @@ with tempfile.TemporaryDirectory() as work:
     rows['__tf_options']['jump']='bad,login'
     run(ok=False)
 print("Defaults, label mapping, optional startup commands, SMB, URL and import totals passed.")
+
+# Logins with a domain work like in the rest of the app: account@domain.
+rows={
+"s0":{"name":"Mail","method":"SSH","ip":"lab","user":"ann@example.org","jump ip":"a__PIPE__b","jump port":"22__PIPE__22","jump user":"bob@example.org__PIPE__"},
+"s1":{"name":"Desk","method":"RDP","ip":"desk","user":"ann@example.org","jump ip":"gw","jump user":"bob@example.org"},
+"s2":{"name":"Default","method":"SSH","ip":"box"},
+"s3":{"name":"Inline","method":"SSH","ip":"ann@example.org@inline:2222"},
+"s4":{"name":"Wrong","method":"SSH","ip":"box2","user":"a@b@c"},
+"__tf_options":{"ssh":"me@example.org","jump":"relay@example.org","rdp":"","labels":{},"commands":[]}}
+with tempfile.TemporaryDirectory() as work:
+    db=Path(work)/'db'
+    c=sqlite3.connect(db)
+    c.executescript(schema)
+    header,*preview=run().splitlines()
+    kinds={x.split("\t")[3]:x.split("\t")[0] for x in preview}
+    assert kinds=={"Mail":"host","Desk":"host","Default":"host","Inline":"host","Wrong":"fix"},preview
+    run(" ".join([header.split()[1]]+[x.split("\t")[1] for x in preview if x.startswith("host")]))
+    stored={name:row for name,*row in c.execute("SELECT name,target,port,rdp_login,jump FROM items JOIN routes ON id=item")}
+    assert stored["Mail"][0]=="ann@example.org@lab" and stored["Mail"][3]=="bob@example.org@a:22,relay@example.org@b:22",stored
+    assert stored["Desk"][2:]==["ann@example.org","bob@example.org@gw:22"] or stored["Desk"][3].startswith("bob@example.org@gw"),stored
+    assert stored["Default"][0]=="me@example.org@box" and stored["Inline"][:2]==["ann@example.org@inline",2222],stored
+print("Logins of the form account@domain passed.")

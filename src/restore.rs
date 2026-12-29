@@ -8,7 +8,7 @@ struct Preview {
     checks:Vec<(String,Option<u16>,Option<String>,String,String)>,
 }
 #[derive(serde::Deserialize)]
-struct Summary { backup:String, added:usize, skipped:usize }
+struct Summary { backup:String, added:usize, skipped:usize, unclear:usize }
 
 fn invoke<T:serde::de::DeserializeOwned>(source:PathBuf,request:String)->Result<T,String>{
     let db=glib::user_data_dir().join("termforge").join("connections.sqlite3");
@@ -171,6 +171,10 @@ fn preview(w:gtk::Window,body:gtk::Box,status:gtk::Label,cancel:gtk::Button,
                     ui.refresh(None);
                     let message=format!("Imported {} sessions · {} skipped. {}Backup saved to {}",done.added,done.skipped,
                         if restore_settings {"Settings imported. Restart for startup options. "} else {""},done.backup);
+                    // Several connections looked the same and none had the same settings.
+                    let message=if done.unclear==0 {message} else {
+                        format!("{message}\n{} cluster members were left out, because several saved connections match. Add them in Clusters.",done.unclear)
+                    };
                     ui.note.set_text(&message);
                     let result=crate::padded(Vertical,14,18);
                     result.append(&note(&message));

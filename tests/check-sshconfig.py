@@ -81,6 +81,14 @@ Host home
     source.write_text("Host broken\n    HostName 192.0.2.30\n    Prot 22\n")
     token,rows=preview()
     assert "OpenSSH reports: " in rows[-1][4] and "line 3" in rows[-1][4],rows
+    # Not selected at first, and listed among the special entries.
+    assert rows[-1][0]=="review" and "cannot connect" in rows[-1][4] and "repeated" not in rows[-1][4],rows
+    # A long file is cut with a note, not silently.
+    source.write_text("".join(f"Host n{i}\n" for i in range(6))+"Host n5\n")
+    whole,script=script,script.replace("HOSTS=2000","HOSTS=4")
+    token,rows=preview()
+    assert sum(r[0]=="host" for r in rows)==4 and [r[3] for r in rows if r[0]=="skip"]==["2 more hosts"],rows
+    script=whole
     source.write_text("Host *\n    User x\n")
     assert "No Host entries" in run(ok=False)
     source.unlink()
