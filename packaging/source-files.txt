@@ -90,6 +90,7 @@ src/importer.rs
 src/journal.rs
 src/main.rs
 src/moba.rs
+src/me.rs
 src/monitor.rs
 src/monitor.sh
 src/mount.rs

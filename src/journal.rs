@@ -22,7 +22,7 @@ pub fn prepare(c:&Settings,p:&Profile,title:&str,host:&str,local:bool,args:&mut 
     let base=dir.join(format!("{stamp}-{}",glib::uuid_string_random()));
     let plan=Plan{base,title:title.into(),host:host.into(),logs,commands,ansi:c.on("log_ansi"),
         stamps:c.on("log_stamps"),exclude:c.1.0.get("log_exclude").cloned().unwrap_or_default()};
-    let exe=std::env::current_exe().map_err(|e|e.to_string())?.to_string_lossy().into_owned();
+    let exe=crate::me::program().ok_or("TermForge cannot find its own program file")?;
     let serialized=serde_json::to_string(&plan).map_err(|e|e.to_string())?;
     let native=args.get(1).is_some_and(|s|s==crate::relay::FLAG) && args.first()==Some(&exe);
     if native {args.drain(..2);}

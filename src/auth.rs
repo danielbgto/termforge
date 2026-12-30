@@ -67,8 +67,8 @@ pub fn environment(remote:&Remote)->Vec<String> {
         route.push((remote.target.clone(),remote.port,remote.key.clone()));
     }
     if route.iter().all(|(_,_,key)|key.is_empty()) {return Vec::new();}
-    let exe=env::current_exe().unwrap_or_else(|_|"/usr/bin/false".into());
-    vec![format!("SSH_ASKPASS={}",exe.display()),"SSH_ASKPASS_REQUIRE=force".into(),
+    let exe=crate::me::program().unwrap_or_else(||"/usr/bin/false".into());
+    vec![format!("SSH_ASKPASS={exe}"),"SSH_ASKPASS_REQUIRE=force".into(),
          format!("{TOKEN}={}",serde_json::to_string(&route).unwrap())]
 }
 

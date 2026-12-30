@@ -83,9 +83,9 @@ pub fn launch(tabs:&gtk::Notebook,note:&gtk::Label,name:&str,r:&Remote,id:i64) {
     if let Err(e)=checked.set_jump(&r.jump) {note.set_text(e);return;}
     checked.profile=r.profile.clone();
     if checked.profile.auth==0 {checked.key=r.key.clone();}
-    let native=std::env::current_exe().ok();
+    let native=crate::me::program();
     let client=if r.profile.display==8 {
-        native.as_deref().and_then(Path::to_str)
+        native.as_deref()
     } else {self::client(r.profile.client)};
     let Some(client)=client else {
         let installed:Vec<_>=(1..4).filter(|&k|self::client(k).is_some()).map(|k|CLIENTS[k as usize]).collect();

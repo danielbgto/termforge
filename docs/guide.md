@@ -149,7 +149,8 @@ only for this.
     browser. TermForge remembers the zoom of each saved page.
   - If a certificate is not trusted, TermForge shows the reason and the details. After you
     check them, you can continue in a private tab. The exception ends with that tab.
-  - Use your normal browser for downloads and for logins that open a new window.
+  - Use your normal browser for downloads and for logins that open a new window. TermForge
+    blocks downloads and says so.
 - **SMB** opens a share in Dolphin.
 - **Local shell** and **Generic command** run on your computer. A command is one program
   with its arguments, without pipes. You are asked before it runs.
@@ -223,7 +224,7 @@ SSH are recorded, RDP and SFTP are not.
 
 The strip below an SSH terminal shows CPU, memory, network, uptime, users and disks of a
 Linux server. Nothing is installed there. It uses the open connection where possible.
-Otherwise press Separate login. F2 → Monitoring turns it off or changes the values and
+If the server refuses that, press Separate login. F2 → Monitoring turns it off or changes the values and
 the interval.
 
 ## Clusters
@@ -302,3 +303,5 @@ To try something without touching your data:
 - **The build stops without memory:** run `CARGO_BUILD_JOBS=1 bash build.sh`.
 - **After an update, "An older version is still running":** quit the old one, also in the
   tray, and start again.
+- **"restart to finish the update" in the window title:** TermForge was updated while it
+  was open. Your sessions go on. Restart it when it suits you.

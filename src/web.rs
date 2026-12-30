@@ -246,6 +246,16 @@ fn show(tabs:&gtk::Notebook,name:&str,r:&Remote,id:i64,exception:Option<&gio::Tl
     let reload_button=reload.downgrade();
     retry.connect_clicked(move |_|if let Some(b)=reload_button.upgrade(){b.emit_clicked();});
     let warn=move |msg:&str|{status.set_text(msg);status.set_visible(!msg.is_empty());};
+    // WebKit saves files by itself. Tabs with one session share this signal.
+    let (err,weak)=(warn.clone(),view.downgrade());
+    let watch=network.connect_download_started(move |_,download|{
+        let Some(v)=weak.upgrade() else {return};
+        if download.web_view().is_some_and(|from|from!=v) {return;}
+        download.cancel();
+        err("Download blocked. Open the page in your browser to download the file.");
+    });
+    let (watched,watch)=(network.downgrade(),RefCell::new(Some(watch)));
+    view.connect_destroy(move |_|if let (Some(n),Some(id))=(watched.upgrade(),watch.take()) {n.disconnect(id);});
     let err=warn.clone();
     view.connect_decide_policy(move |_,decision,kind|{
         use webkit6::PolicyDecisionType;
@@ -262,6 +272,8 @@ fn show(tabs:&gtk::Notebook,name:&str,r:&Remote,id:i64,exception:Option<&gio::Tl
     let (err,pending)=(warn.clone(),failed.clone());
     view.connect_load_failed(move |v,_,_,e|{
         if pending.borrow().is_some(){return true;}
+        // The page itself was a file. The message about it is there already.
+        if e.matches(webkit6::PolicyError::FrameLoadInterruptedByPolicyChange) {return true;}
         if !v.is_loading(){err(&format!("Page failed to load · {e}"));}
         false
     });

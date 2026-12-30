@@ -13,6 +13,13 @@ pub struct Mount {
 // Escape a single value only. The mount_options list has real separators.
 fn fuse_option(value:&str)->String {value.replace(',',r"\,")}
 
+// OpenSSH splits an option at spaces, unless the value is in quotes.
+fn ssh_value(value:&str)->String {
+    if value.chars().any(|c|c.is_whitespace() || matches!(c,'"'|'\''|'\\'|'#')) {
+        format!("\"{}\"",value.replace('\\',r"\\").replace('"',"\\\""))
+    } else {value.to_owned()}
+}
+
 // SSHFS splits its ssh_command at spaces. OpenSSH also accepts a tab in a value.
 fn ssh_word(value:&str)->String {value.replace(' ',"\t")}
 
@@ -67,7 +74,7 @@ impl Mount {
         if ssh.contains(' ') {cmd.arg("-o").arg(format!("ssh_command={}",fuse_option(&ssh.replace('\\',r"\\"))));}
         cmd.args(["-f","-o"]).arg(crate::session::mount_options(&remote.profile));
         if let Some(port)=remote.port {cmd.arg("-p").arg(port.to_string());}
-        if remote.profile.auth==2 {cmd.arg("-o").arg(format!("IdentityFile={}",fuse_option(&remote.profile.identity)));}
+        if remote.profile.auth==2 {cmd.arg("-o").arg(format!("IdentityFile={}",fuse_option(&ssh_value(&remote.profile.identity).replace('\\',r"\\"))));}
         for option in remote.options() {cmd.arg("-o").arg(fuse_option(option));}
         cmd.arg(spec(remote,root)).arg(&m.path).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
         if !remote.key.is_empty() || !remote.profile.hop_keys.is_empty() {
@@ -114,6 +121,20 @@ impl Drop for Mount {
             return;
         }
         let _ = fs::remove_dir(&self.path);
+    }
+}
+
+#[test]
+fn key_path_with_spaces() {
+    assert_eq!(ssh_value("/home/me/.ssh/id"),"/home/me/.ssh/id");
+    assert_eq!(ssh_value("/home/me/my key"),"\"/home/me/my key\"");
+    assert_eq!(ssh_value(r#"/a "b" \c"#),r#""/a \"b\" \\c""#);
+    // OpenSSH reads back what we mean.
+    for path in ["/tmp/my key","/tmp/it's",r#"/tmp/a "b" \c #1"#] {
+        let out=std::process::Command::new("/usr/bin/ssh").args(["-F","/dev/null","-G","-o"])
+            .arg(format!("IdentityFile={}",ssh_value(path))).arg("host").output().unwrap();
+        let text=String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.lines().any(|l|l==format!("identityfile {path}")),"{path}: {}",String::from_utf8_lossy(&out.stderr));
     }
 }
 

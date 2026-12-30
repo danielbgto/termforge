@@ -473,6 +473,7 @@ impl Leaf {
         // current choice.
         let mut args=self.spec.argv.clone();
         let mut env=self.spec.environment.clone();
+        crate::me::refresh(&mut args,&mut env);
         let engine=self.spec.paint.map(|mode|paint(&mut args,mode));
         self.engine.set(engine);
         if let Some(path)=crate::engine::switch().filter(|_|engine==Some(Engine::Live)) {
@@ -936,7 +937,7 @@ fn paint(command:&mut Vec<String>,mode:u32)->Engine {
     if choice==Choice::ChromaTerm {
         if let Some(ct)=find_ct() {*command=with_ct(std::mem::take(command),ct);return Engine::ChromaTerm;}
     }
-    let Some(exe)=std::env::current_exe().ok().and_then(|p|p.into_os_string().into_string().ok()) else {return Engine::Plain};
+    let Some(exe)=crate::me::program() else {return Engine::Plain};
     command.splice(0..0,[exe,crate::relay::FLAG.to_owned()]);
     if mode==0 && engine::switch().is_some() {Engine::Live} else {Engine::Rust}
 }

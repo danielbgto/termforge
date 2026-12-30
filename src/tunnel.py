@@ -1,4 +1,5 @@
 """One dedicated OpenSSH process per RDP tab. Run inside VTE for SSH prompts."""
+import hashlib
 import os
 import signal
 import socket
@@ -59,6 +60,8 @@ def protected(key,user,jump,host,port,client,*args):
         stop(proc)
 
 CONFIG=None
+# Below the ports that Linux gives to outgoing connections.
+PORTS=range(28200,32200)
 NATIVE_VIEW=None
 
 def gateway_args(jump,ssh):
@@ -82,12 +85,32 @@ def gateway_args(jump,ssh):
         base.extend(["-p",gport])
     return gateway,base
 
+def local_port(jump,host,port):
+    """The same free port for the same desktop each time, if possible.
+
+    FreeRDP remembers a certificate by address and port. With another port for
+    each connection it would ask again and again, also after a real change.
+    """
+    first=int.from_bytes(hashlib.sha256("\n".join((jump,host,str(port))).encode()).digest()[:4],"big")
+    for n in range(20):
+        port=PORTS.start+(first+n)%len(PORTS)
+        with socket.socket() as sock:
+            # As OpenSSH does: connections that just ended do not block the port.
+            sock.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
+            try:
+                sock.bind(("127.0.0.1",port))
+                sock.listen(1)
+                return port
+            except OSError:
+                pass
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1",0))
+        return sock.getsockname()[1]
+
 def run(jump,host,port,client,*login,ssh="/usr/bin/ssh",secret=None):
     gateway,base=gateway_args(jump,ssh)
     dest=f"[{host}]" if ":" in host else host
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1",0))
-        local=sock.getsockname()[1]
+    local=local_port(jump,host,port)
     forward=f"127.0.0.1:{local}:{dest}:{port}"
     master=desktop=None
     try:

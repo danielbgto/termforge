@@ -89,3 +89,18 @@ table="""Filesystem 1024-blocks Used Available Capacity Mounted on
 shown=subprocess.check_output(["awk",program],input=table,text=True)
 assert shown=="/media/Data Disk 10%  /media/Data  Archive 80%  /mnt/100% full 5%  / 50%  ",shown
 print("Disk names with spaces passed.")
+
+# FreeRDP remembers a certificate by address and port. A tunnel keeps its port.
+import socket
+tunnel=runpy.run_path(str(src/"tunnel.py"))
+local_port,ports=tunnel["local_port"],tunnel["PORTS"]
+first=local_port("gw","desk","3389")
+assert first==local_port("gw","desk","3389") and first in ports
+assert len({local_port("gw",f"desk{n}","3389") for n in range(40)})>30
+with socket.socket() as busy:
+    busy.bind(("127.0.0.1",first))
+    busy.listen()
+    second=local_port("gw","desk","3389")
+    assert second in ports and second!=first==local_port.__globals__["PORTS"].start+(first-ports.start)
+assert local_port("gw","desk","3389")==first
+print("Tunnels keep their local port.")

@@ -258,13 +258,19 @@ impl Desktop {
             return;
         }
         let Some(app)=w.application() else {return};
-        if !cfg.on("confirm") || crate::detach::total()==0 {app.quit();return;}
+        let copies=crate::files::transfers();
+        if copies==0 && (!cfg.on("confirm") || crate::detach::total()==0) {app.quit();return;}
         self.asking.set(true);
         self.restore(w);
         let dialog=gtk::Window::builder().title("Quit TermForge?").modal(true)
             .transient_for(w).destroy_with_parent(true).build();
         let body=padded(Vertical,14,18);
-        let message=gtk::Label::new(Some("Quitting closes all tabs, also in separate windows, and can interrupt transfers."));
+        let message=gtk::Label::new(Some(&match copies {
+            0=>"Quitting closes all tabs, also in separate windows.".to_owned(),
+            1=>"Files are being copied in one tab. Quitting stops that and closes all tabs. Files that are complete stay.".into(),
+            n=>format!("Files are being copied in {n} tabs. Quitting stops that and closes all tabs. Files that are complete stay."),
+        }));
+        message.set_max_width_chars(60);
         message.set_wrap(true);
         body.append(&message);
         let actions=gtk::Box::new(Horizontal,8);
@@ -279,13 +285,36 @@ impl Desktop {
         crate::escape_cancels(&dialog,&cancel);
         let d=self.clone();
         dialog.connect_close_request(move |_| {d.asking.set(false);glib::Propagation::Proceed});
-        quit.connect_clicked(move |_|app.quit());
+        let (text,back)=(message.clone(),cancel.clone());
+        quit.connect_clicked(move |b|{
+            crate::files::stop_transfers();
+            if crate::files::transfers()==0 {app.quit();return;}
+            // Leave time to remove incomplete files. A dead server must not block the exit.
+            for w in [b,&back] {w.set_sensitive(false);}
+            text.set_text("Stopping the file transfer…");
+            let (app,since)=(app.clone(),std::time::Instant::now());
+            glib::timeout_add_local(Duration::from_millis(50),move ||{
+                if crate::files::transfers()>0 && since.elapsed().as_secs()<8 {return glib::ControlFlow::Continue;}
+                app.quit();
+                glib::ControlFlow::Break
+            });
+        });
         dialog.present();
         cancel.grab_focus();
     }
     pub fn start(self:&Rc<Self>,w:&gtk::ApplicationWindow) {
         let cfg=Settings::load(&self.ui);
         crate::journal::maintain(&cfg,&self.ui.note);
+        // An update replaces the program on disk. This window still runs the old one.
+        let weak=w.downgrade();
+        let check=Rc::new(move ||if let Some(w)=weak.upgrade() {
+            let hint=" · restart to finish the update";
+            let title=w.title().unwrap_or_default();
+            if !title.ends_with(hint) && crate::me::replaced() {w.set_title(Some(&format!("{title}{hint}")));}
+        });
+        let test=check.clone();
+        w.connect_is_active_notify(move |_|test());
+        self.ui.tabs.connect_switch_page(move |_,_,_|check());
         let daily=Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_secs(86400),move ||{
             let Some(d)=daily.upgrade() else {return glib::ControlFlow::Break};

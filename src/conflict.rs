@@ -107,6 +107,13 @@ fn check_mode(actual:u32,requested:u32)->Result<(),String> {
     Ok(())
 }
 
+// Reading it with umask(2) would change it for a moment, also for other threads.
+fn umask()->u32 {
+    fs::read_to_string("/proc/self/status").ok()
+        .and_then(|s|s.lines().find_map(|l|l.strip_prefix("Umask:")).and_then(|v|u32::from_str_radix(v.trim(),8).ok()))
+        .unwrap_or(0o022)
+}
+
 // Keep incomplete bytes out of the destination namespace, including when
 // creating a file for the first time. Dropping the staging file unlinks it.
 fn stage(src:&Path,dest:&Path,mode:Option<u32>,upload:bool,cancel:&gio::Cancellable,
@@ -117,7 +124,9 @@ fn stage(src:&Path,dest:&Path,mode:Option<u32>,upload:bool,cancel:&gio::Cancella
     if !meta.is_file(){return Err("Expected a regular file".into())}
     // Bound a growing log to its initial length. EOF before that is still an error.
     let mut input=input.take(meta.len());
-    let mode=mode.unwrap_or(meta.mode()) & 0o777;
+    // A new local file respects the umask, like any other. A replaced one keeps its mode.
+    let limit=if upload || mode.is_some() {0} else {umask()};
+    let mode=mode.unwrap_or(meta.mode()) & 0o777 & !limit;
     // Never grant extra owner permissions or let other users write the partial file.
     // Local staging stays private. Some servers accept mode only during creation.
     let initial=if upload {mode & 0o755} else {0o600};
@@ -357,6 +366,19 @@ mod tests {
         assert_eq!(fs::read(&dest).unwrap(),initial);
         publish_reserved(file,&numbered(&dest,1),None,&c).unwrap();
         assert_eq!(fs::read(numbered(&dest,1)).unwrap(),fs::read(&src).unwrap());
+    }
+
+    #[test]
+    fn new_local_files_respect_the_umask(){
+        let dir=tempfile::tempdir().unwrap();
+        let (src,dest)=(dir.path().join("a"),dir.path().join("b"));
+        fs::write(&src,b"x").unwrap();
+        fs::set_permissions(&src,fs::Permissions::from_mode(0o777)).unwrap();
+        let c=gio::Cancellable::new();
+        let mode=|mode,upload|stage(&src,&dest,mode,upload,&c,&mut |_,_|{}).unwrap().as_file().metadata().unwrap().mode() & 0o777;
+        assert_eq!(mode(None,false),0o777 & !umask());
+        assert_eq!(mode(None,true),0o777);
+        assert_eq!(mode(Some(0o664),false),0o664);
     }
 
     #[test]

@@ -3,6 +3,35 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.31.9 · 2026-12-30
+
+Logins
+- `DOMAIN\user` works with host names in capital letters. OpenSSH used your local account
+  name instead. A password saved for such a connection has to be saved once more.
+- Monitoring uses the login of the terminal, also with a saved password. Before, each
+  connection logged in twice, and a wrong password counted twice.
+- SFTP works with a key file that has spaces in its path.
+
+Sessions
+- New tabs and reconnects still work after an update while TermForge is open. The window
+  title says that a restart is due.
+- A lost RDP connection reconnects, or ends with a message, also while you move the mouse
+  or type. Before, the session often just closed.
+- RDP through a jump host asks about a certificate once and reports a changed one. Expect
+  one more question for each desktop after this update.
+
+Files, web and logs
+- Closing a tab or quitting asks first while files are being copied. Incomplete files are
+  removed.
+- Web pages in tabs can no longer save files by themselves. A message says so.
+- Downloaded files respect your permission mask (umask).
+- The session log continues at the next prompt after a private key without an END line.
+
+Other
+- The Connect button has an icon on GNOME and Ubuntu.
+- Updated the libraries for the tray icon (zbus 5.19.2, zvariant 5.15.2), which had
+  security notices (RUSTSEC-2026-0740 and RUSTSEC-2026-0741).
+
 ## 0.31.8 · 2026-12-29
 
 - Merging a backup links a cluster to the right connection when several have the same

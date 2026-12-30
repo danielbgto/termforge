@@ -1,4 +1,4 @@
-// One opt-in, read-only SSH collector per monitored pane. Never use VTE input.
+// One read-only SSH collector per monitored pane. It is on unless a profile turns it off. Never use VTE input.
 use crate::{auth,session::Remote};
 use gtk::{glib,prelude::*};
 use std::{cell::{Cell,RefCell},io::{BufRead,BufReader,Read},process::{Child,Command,Stdio},
@@ -102,6 +102,11 @@ pub struct Strip {
     child:RefCell<Option<Child>>,generation:Cell<u64>,
 }
 
+fn asks(r:&Remote)->bool {
+    r.rdp.is_none() && (r.key.is_empty() ||
+        r.jump.split(',').any(|h|!h.is_empty() && !r.profile.hop_keys.contains_key(h)))
+}
+
 impl Strip {
     pub fn snapshot(&self)->String {self.label.text().to_string()}
     pub fn attach(view:&gtk::Box,remote:&Remote)->Rc<Self> {
@@ -120,15 +125,16 @@ impl Strip {
         let weak=Rc::downgrade(&strip);
         strip.button.connect_clicked(move |_|if let Some(s)=weak.upgrade() {
             if s.child.borrow().is_some() {s.stop("Monitoring paused");}
-            else if s.separate.replace(false) {s.collect(false,true);}
+            else if s.separate.replace(false) {s.collect(false,s.asks());}
             else {s.start();}
         });
         strip
     }
-    fn sharing(&self)->bool {
-        self.remote.rdp.is_none() && (self.remote.key.is_empty() ||
-            self.remote.jump.split(',').any(|h|!h.is_empty() && !self.remote.profile.hop_keys.contains_key(h)))
-    }
+    // Use the login of the terminal. A second one counts against the limit of
+    // failed logins, and asks again on servers with a second factor.
+    fn sharing(&self)->bool {self.remote.rdp.is_none()}
+    // A login of its own needs a question, unless all passwords are saved.
+    fn asks(&self)->bool {asks(&self.remote)}
     pub fn prepare(&self,args:&mut Vec<String>) {
         self.socket.take();
         self.separate.set(false);
@@ -260,7 +266,7 @@ impl Strip {
                         Err(mpsc::TryRecvError::Empty) if last.elapsed().as_secs()<5=>return glib::ControlFlow::Continue,
                         _=>"Monitor disconnected",
                     };
-                    if (shared && !received) || interactive {s.offer_login(message);}
+                    if (shared && !received) || (!shared && interactive) {s.offer_login(message);}
                     else {s.stop(message);}
                     return glib::ControlFlow::Break;
                 }
@@ -281,6 +287,18 @@ impl Drop for Strip {
             thread::spawn(move ||{let _=child.wait();});
         }
     }
+}
+
+#[test]
+fn separate_login_asks_only_without_saved_passwords() {
+    let mut r=Remote::parse("demo@host.invalid","").unwrap();
+    assert!(asks(&r));
+    r.key="saved".into();
+    assert!(!asks(&r));
+    r.set_jump("gw").unwrap();
+    assert!(asks(&r));
+    r.profile.hop_keys.insert("gw".into(),"saved too".into());
+    assert!(!asks(&r));
 }
 
 #[test]

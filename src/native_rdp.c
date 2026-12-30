@@ -33,6 +33,7 @@ typedef struct {
 typedef struct {
     rdpClientContext common;
     BOOL dirty, caps, dynamic, share;
+    BOOL broken; // Sending input failed
     BOOL ready, requested, again; // Clipboard: server started, asked, ask again
     UINT32 offered,wanted,local_kind,remote_kind; // Format, or 0
     time_t asked;
@@ -353,15 +354,23 @@ static BOOL send_frame(View* v,int fd)
     return ok;
 }
 
+// Input fails when the line to the server is gone. That is not the end of the
+// window, so remember it and let the session loop reconnect.
+static BOOL sent(View* v,BOOL ok)
+{
+    if (!ok) v->broken=TRUE;
+    return TRUE;
+}
+
 static BOOL key(View* v,unsigned code,unsigned down)
 {
     rdpInput* in=v->common.context.input;
-    if (code==127) return !down || freerdp_input_send_keyboard_pause_event(in);
+    if (code==127) return !down || sent(v,freerdp_input_send_keyboard_pause_event(in));
     unsigned scan=tf_scan(code);
     if (!scan || (!down && !v->keys[code])) return TRUE;
     v->keys[code]=down;
     UINT16 flags=(scan&0x100 ? KBD_FLAGS_EXTENDED : 0) | (down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE);
-    return freerdp_input_send_keyboard_event(in,flags,(UINT8)scan);
+    return sent(v,freerdp_input_send_keyboard_event(in,flags,(UINT8)scan));
 }
 
 static BOOL button(View* v,unsigned b,unsigned down)
@@ -377,9 +386,9 @@ static BOOL button(View* v,unsigned b,unsigned down)
         // Back and forward
         if (!freerdp_settings_get_bool(v->common.context.settings,FreeRDP_HasExtendedMouseEvent)) return TRUE;
         flags=(b==8 ? PTR_XFLAGS_BUTTON1 : PTR_XFLAGS_BUTTON2) | (down ? PTR_XFLAGS_DOWN : 0);
-        return freerdp_input_send_extended_mouse_event(v->common.context.input,flags,v->x,v->y);
+        return sent(v,freerdp_input_send_extended_mouse_event(v->common.context.input,flags,v->x,v->y));
     } else return TRUE;
-    return freerdp_input_send_mouse_event(v->common.context.input,flags,v->x,v->y);
+    return sent(v,freerdp_input_send_mouse_event(v->common.context.input,flags,v->x,v->y));
 }
 
 static void layout(View* v)
@@ -409,7 +418,7 @@ static BOOL command(View* v,FILE* stream)
         case 'M':
             if (count!=2 || a>=3840 || b>=2160) return FALSE;
             v->x=a; v->y=b;
-            return freerdp_input_send_mouse_event(v->common.context.input,PTR_FLAGS_MOVE,a,b);
+            return sent(v,freerdp_input_send_mouse_event(v->common.context.input,PTR_FLAGS_MOVE,a,b));
         case 'B': return count==2 && button(v,a,b);
         case 'K': return count==2 && key(v,a,b);
         case 'R':
@@ -417,7 +426,7 @@ static BOOL command(View* v,FILE* stream)
             for (unsigned i=1;i<=3;i++) if (v->buttons[i] && !button(v,i,0)) return FALSE;
             return TRUE;
         case 'L': // Scroll, Num and Caps Lock, as in KBD_SYNC
-            return count==1 && a<8 && freerdp_input_send_synchronize_event(v->common.context.input,a);
+            return count==1 && a<8 && sent(v,freerdp_input_send_synchronize_event(v->common.context.input,a));
         case 'D':
             if (count!=2 || !tf_dimensions(a,b)) return FALSE;
             v->width=a & ~1u; v->height=b;
@@ -474,7 +483,19 @@ static BOOL again(rdpContext* c)
     if (!client_auto_reconnect_ex(c->instance,still_wanted)) return FALSE;
     fprintf(stderr,"Connected again.\n");
     ((View*)c)->dirty=TRUE;
+    ((View*)c)->broken=FALSE;
     return TRUE;
+}
+
+// The exit code after the connection ended. 0 is a normal end.
+static int ended(rdpContext* c)
+{
+    explain(c);
+    // The server ended it, for example after a sign-out or because
+    // another computer took over. That is not a lost connection.
+    UINT32 info=freerdp_error_info(c->instance);
+    if (info==ERRINFO_SUCCESS && !freerdp_get_last_error(c)) fprintf(stderr,"The connection to the server was lost.\n");
+    return info==ERRINFO_SUCCESS || info>12;
 }
 
 static int session(rdpContext* c,FILE* stream)
@@ -492,14 +513,18 @@ static int session(rdpContext* c,FILE* stream)
         if (result==WAIT_FAILED) return 1;
         if (result!=WAIT_TIMEOUT && !freerdp_check_event_handles(c)) {
             if (again(c)) continue;
-            explain(c);
-            // The server ended it, for example after a sign-out or because
-            // another computer took over. That is not a lost connection.
-            UINT32 info=freerdp_error_info(c->instance);
-            return info==ERRINFO_SUCCESS || info>12;
+            return ended(c);
         }
         for (int i=0;i<128 && poll(&sock,1,0)>0;i++) {
             if (!(sock.revents&POLLIN) || !command((View*)c,stream)) return 0;
+            if (((View*)c)->broken) break;
+        }
+        if (((View*)c)->broken) {
+            // Closing the tab can be the reason as well. Then nobody waits.
+            still_wanted(c->instance);
+            // What the server said last, such as a sign-out, may still arrive.
+            freerdp_check_event_handles(c);
+            if (freerdp_error_info(c->instance)!=ERRINFO_SUCCESS || !again(c)) return ended(c);
         }
         layout((View*)c);
     }

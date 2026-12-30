@@ -8,6 +8,7 @@ mod journal;
 mod look;
 mod passwords;
 mod hops;
+mod me;
 mod monitor;
 mod icons;
 mod removal;
@@ -52,6 +53,7 @@ fn main() -> glib::ExitCode {
     embedded::worker_entry();
     relay::entry();
     auth::askpass_entry();
+    me::started();
     let app = gtk::Application::builder().application_id("io.github.danielbgto.TermForge").build();
     app.connect_activate(|app| {
         if let Some(window) = app.active_window().or_else(||app.windows().into_iter().next()) {
@@ -1539,6 +1541,7 @@ fn active_sessions_are_protected_for_all_close_actions() {
 fn is_split(page:&gtk::Widget)->bool {page.first_child().is_some_and(|c|c.is::<gtk::Paned>())}
 fn protected(page:&gtk::Widget,middle:bool)->bool {
     confirm_tab_close(is_split(page),page.has_css_class("termforge-terminal"),middle,page.has_css_class("tf-all-ended"))
+        || files::transferring(page)
 }
 
 fn close_tab(book:&gtk::Notebook,page:&gtk::Widget,middle:bool) {
@@ -1552,10 +1555,12 @@ fn close_tab(book:&gtk::Notebook,page:&gtk::Widget,middle:bool) {
     let name=book.tab_label(page).and_then(|h|h.first_child()).and_then(|s|s.next_sibling())
         .and_then(|w|w.downcast::<gtk::Label>().ok()).map(|l|l.text().to_string()).unwrap_or_default();
     let child=page.downgrade();
-    let message=if split {"Closing this tab ends all sessions in its panes."}
+    let transfer=files::transferring(page);
+    let message=if transfer {"Files are being copied. Closing this tab stops that. Files that are complete stay."}
+        else if split {"Closing this tab ends all sessions in its panes."}
         else if terminal {"Closing this tab ends the active session."}
         else {"Close this tab? Unsaved work may be lost."};
-    confirm_session_close(book,&name,if split {"Close split tab?"} else {"Close active tab?"},
+    confirm_session_close(book,&name,if transfer {"Stop the file transfer?"} else if split {"Close split tab?"} else {"Close active tab?"},
         message,if split {"Close all panes"} else {"Close tab"},move || {
             let Some(p)=child.upgrade() else {return};
             if let Some(t)=detach::home(&p) {t.remove_page(t.page_num(&p));}

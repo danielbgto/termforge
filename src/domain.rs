@@ -39,6 +39,8 @@ pub fn prepare(source:&Remote)->Result<(Remote,Option<String>),String> {
         return Ok((r,path));
     }
     let mut accounts=BTreeMap::new();
+    // OpenSSH compares host names letter by letter. Write each one as typed.
+    let mut typed=std::collections::BTreeSet::new();
     let mut strip=|target:&str|->Result<String,String>{
         Remote::parse(target,"")?;
         if target.trim()!=target {return Err("Invalid SSH address".into());}
@@ -48,6 +50,7 @@ pub fn prepare(source:&Remote)->Result<(Remote,Option<String>),String> {
         if let Some(prev)=accounts.insert(key,name.to_owned()) {
             if prev!=name {return Err("Use distinct SSH host aliases for different accounts on the same host.".into());}
         }
+        if !name.is_empty() {typed.insert((host.to_owned(),name.to_owned()));}
         Ok((if name.is_empty(){target}else{host}).to_owned())
     };
     r.target=strip(&r.target)?;
@@ -60,9 +63,7 @@ pub fn prepare(source:&Remote)->Result<(Remote,Option<String>),String> {
     }
     r.jump=hops.join(",");
     let mut body=String::new();
-    for (host,user) in accounts {
-        if !user.is_empty() {body.push_str(&format!("Host {host}\n    User {user}\n"));}
-    }
+    for (host,user) in typed {body.push_str(&format!("Host {host}\n    User {user}\n"));}
     body.push_str(policy);
     body.push_str(includes);
     Ok((r,Some(config(body)?)))
@@ -81,4 +82,18 @@ fn saved_jump_preserves_host_policy_without_embedding_credentials() {
     assert!(!cfg.contains("StrictHostKeyChecking"));
     assert!(cfg.contains("Include ~/.ssh/config"));
     assert!(!cfg.contains("ref-test"));
+}
+
+// OpenSSH compares Host lines letter by letter with the name on its command line.
+#[test]
+fn hosts_keep_their_spelling() {
+    let mut r=Remote::parse(r"LAB\alice@Server01","").unwrap();
+    r.set_jump(r"LAB\bob@GW:2022").unwrap();
+    let (route,path)=prepare(&r).unwrap();
+    assert_eq!((route.target.as_str(),route.jump.as_str()),("Server01","GW:2022"));
+    let text=std::fs::read_to_string(path.unwrap()).unwrap();
+    assert!(text.contains("Host Server01\n    User LAB\\alice\n") && text.contains("Host GW\n    User LAB\\bob\n"),"{text}");
+    // One host in two spellings is still one host.
+    r.set_jump(r"LAB\bob@SERVER01").unwrap();
+    assert!(prepare(&r).is_err());
 }

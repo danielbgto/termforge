@@ -216,6 +216,28 @@ struct Browser {
     hidden: Cell<bool>,
 }
 
+thread_local! {
+    static OPEN:RefCell<Vec<(glib::WeakRef<gtk::Box>,std::rc::Weak<Browser>)>>=const {RefCell::new(Vec::new())};
+}
+fn open_tabs()->Vec<(gtk::Box,Rc<Browser>)> {
+    OPEN.with(|o|{
+        o.borrow_mut().retain(|(page,b)|page.upgrade().is_some() && b.strong_count()>0);
+        o.borrow().iter().filter_map(|(page,b)|Some((page.upgrade()?,b.upgrade()?))).collect()
+    })
+}
+// File tabs with a running copy.
+pub fn transferring(page:&gtk::Widget)->bool {
+    open_tabs().iter().any(|(p,b)|p.upcast_ref::<gtk::Widget>()==page && b.moving())
+}
+pub fn transfers()->usize {open_tabs().iter().filter(|(_,b)|b.moving()).count()}
+// Stop all copies. Each one removes its incomplete file, then transfers() counts down.
+pub fn stop_transfers() {
+    for (_,b) in open_tabs() {
+        b.jobs.borrow_mut().clear();
+        if let Some(c)=b.cancel.borrow().as_ref() {c.cancel();}
+    }
+}
+
 impl Drop for Browser {
     fn drop(&mut self) {
         self.life.cancel();
@@ -226,6 +248,7 @@ impl Drop for Browser {
 impl Browser {
     // The tab can move between windows.
     fn window(&self)->Option<gtk::ApplicationWindow> {crate::detach::window_of(&self.status)}
+    fn moving(&self)->bool {self.cancel.borrow().is_some()}
     fn message(&self,text:&str) {
         self.status.set_text(text);
         self.status.set_tooltip_text(Some(text));
@@ -654,6 +677,7 @@ pub fn open(tabs:&gtk::Notebook, name:&str, remote:&Remote) {
     page.insert_action_group("files",Some(&actions));
     crate::available::provide(&page,|id|matches!(id,"copy"|"paste"));
     crate::keep(&page,b.clone());
+    OPEN.with(|o|o.borrow_mut().push((page.downgrade(),Rc::downgrade(&b))));
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak = Rc::downgrade(&b);

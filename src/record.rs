@@ -37,10 +37,18 @@ static PROMPT:LazyLock<Regex>=LazyLock::new(||Regex::new(
 static SENSITIVE:LazyLock<Regex>=LazyLock::new(||Regex::new(
     r"(?i)(passw(?:or)?d|passphrase|secret|token|authorization:|api[_-]?key|/p:|--password|sshpass|://[^/\s:]+:[^/\s]+@|private key|(?:mysql|mysqldump)\b.*\s-p\S)").unwrap());
 
+// A prompt that cannot be a part of a quoted or commented key: "> " and "# " can.
+static KEY_OVER:LazyLock<Regex>=LazyLock::new(||Regex::new(
+    r"^(?:(?:\[[^\]\r\n]{1,256}\]|[^\s@]+@[^\s]+?)[$#%>]|(?:[A-Za-z0-9._-]+(?::\S*)?)?[$%])\s").unwrap());
+// RSA with 16384 bits has about 200 lines.
+const KEY_LINES:u32=400;
+
 #[derive(Default)]
 struct Line {
     buf:Vec<u8>, ansi:Vec<u8>, esc:Vec<u8>, state:u8, alt:bool,
-    mark:Option<usize>, skip:bool, private_block:bool, edited:bool,
+    mark:Option<usize>, skip:bool, edited:bool,
+    // Lines since a private key began, until it ends.
+    private:Option<u32>,
 }
 impl Line {
     fn clear(&mut self) {
@@ -93,9 +101,13 @@ impl Line {
     fn classify(&mut self,exclude:&[String])->(String,Option<String>) {
         if self.skip {return ("[oversized line omitted]".into(),None);}
         let s=String::from_utf8_lossy(&self.buf);
-        if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY") {self.private_block=true;}
-        if self.private_block {
-            if s.contains("-----END ") && s.contains("PRIVATE KEY") {self.private_block=false;}
+        if s.contains("-----BEGIN ") && s.contains("PRIVATE KEY") {self.private=Some(0);}
+        else if let Some(lines)=self.private {
+            // Without an END line, the next prompt ends the key, or a length that no key has.
+            self.private=if lines>=KEY_LINES || self.mark.is_some() || KEY_OVER.is_match(&s) {None} else {Some(lines+1)};
+        }
+        if self.private.is_some() {
+            if s.contains("-----END ") && s.contains("PRIVATE KEY") {self.private=None;}
             return ("[private key omitted]".into(),None);
         }
         if SENSITIVE.is_match(&s) || exclude.iter().any(|e|s.to_lowercase().contains(e.as_str())) {
@@ -143,8 +155,8 @@ impl Writer {
         if self.failed {return;}
         let pause=self.plan.file("pause").try_exists().unwrap_or(true);
         if pause!=self.paused {
-            let private_block=self.line.private_block;
-            self.line=Line{private_block,..Line::default()};self.paused=pause;
+            let private=self.line.private;
+            self.line=Line{private,..Line::default()};self.paused=pause;
             if let Some(f)=&mut self.log {let _=writeln!(f,"[{}] Recording {}",now(),if pause {"paused"} else {"resumed"});}
         }
         if pause {
@@ -205,6 +217,36 @@ mod tests {
             assert_eq!(history.split_once('\t').unwrap().1,"ls -la\n");
         }
         Ok(())
+    }
+
+    #[test]
+    fn unfinished_key_ends_at_the_prompt() {
+        let run=|text:&str|{
+            let mut line=Line::default();
+            let mut out=Vec::new();
+            for row in text.lines() {
+                for &b in row.as_bytes() {line.push(b);}
+                out.push(line.classify(&[]));
+                line.clear();
+            }
+            out
+        };
+        let shown=|text:&str|run(text).into_iter().map(|r|r.0).collect::<Vec<_>>();
+        let hidden="[private key omitted]";
+        for prompt in ["$ uptime","[me@lab ~]$ uptime","root@lab:~# uptime","lab% uptime","x \u{1b}]133;B\u{7}uptime"] {
+            let rows=run(&format!("$ head key\n-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n\nAAAABBBB\n{prompt}\nup 3 days"));
+            assert!(rows[1..5].iter().all(|r|r.0==hidden),"{rows:?}");
+            assert_eq!((rows[5].1.as_deref(),rows[6].0.as_str()),(Some("uptime"),"up 3 days"),"{prompt}");
+        }
+        // Quoted and commented keys stay hidden to the end.
+        for mark in ["> ","# ","  ","+","12  "] {
+            let key:String=["-----BEGIN PRIVATE KEY-----","AAAABBBBCCCC","Zz==","-----END PRIVATE KEY-----"].iter().map(|l|format!("{mark}{l}\n")).collect();
+            assert_eq!(shown(&(key+"after")),[hidden,hidden,hidden,hidden,"after"]);
+        }
+        // A new key at a prompt line starts again. No key is longer than the limit.
+        assert_eq!(shown("-----BEGIN PRIVATE KEY-----\n$ echo -----BEGIN PRIVATE KEY-----\nAAAA")[2],hidden);
+        let long=shown(&format!("-----BEGIN PRIVATE KEY-----\n{}","text\n".repeat(KEY_LINES as usize+5)));
+        assert!(long[KEY_LINES as usize]==hidden && long[KEY_LINES as usize+1]=="text");
     }
 
     #[test]

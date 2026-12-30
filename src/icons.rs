@@ -29,6 +29,8 @@ fn names(symbol:&str)->Vec<&str> {
     let other:&[&str]=match symbol {
         "web-browser-symbolic"=>&["internet-web-browser-symbolic","globe-symbolic","applications-internet-symbolic","applications-internet"],
         "network-transmit-receive-symbolic"=>&["exchange-positions-symbolic","view-sort-symbolic","network-connect-symbolic","document-send-symbolic"],
+        // Neither GNOME nor Ubuntu has this one.
+        "network-connect-symbolic"=>&["network-wired-symbolic","network-transmit-receive-symbolic"],
         "view-list-bullet-symbolic"=>&["open-menu-symbolic","application-menu-symbolic"],
         "dialog-warning-symbolic"=>&["state-warning-symbolic","dialog-warning"],
         // Breeze draws a cross for "remove" at small sizes.
