@@ -88,20 +88,25 @@ to get another one.
 ## SFTP
 
 Right-click a connection and choose SFTP files, or press SFTP to open the files of the
-session on screen. Your computer is on the left and the server on the right.
+session on screen. If that tab has no server, TermForge offers the connection that is
+selected in the list. Your computer is on the left and the server on the right.
 
+- Click a column title to sort. Right-click a title to choose the columns. Columns without
+  enough room are left out until the window is wider.
 - Copy with drag and drop, Upload and Download, or Ctrl+C and Ctrl+V.
 - Several copies wait in a queue. Expand **Transfers** to see it. If one stops with an
   error, the others wait until you press Resume queue.
 - If a file exists, you can overwrite it, skip it or keep both. A replacement is written
   under a temporary name first, so an interrupted copy does not damage the old file.
-- Links are skipped when folders are copied.
+- A link shows where it leads, and a link to a folder opens it. Copying skips links.
 - **Delete is permanent.** There is no Trash. Folders with content need an extra tick,
   and TermForge shows how much is inside.
 - Permissions takes numbers such as 640. The server decides if it accepts them.
 - Files cannot be edited in place.
 
-SFTP uses SSHFS and opens its own connection. It may ask for the password again.
+SFTP uses SSHFS and opens its own connection. It may ask for the password again. Lists
+and small files use a second channel of this connection, which is faster. If the server
+allows only one, all goes through SSHFS.
 
 ## RDP
 
@@ -224,8 +229,8 @@ SSH are recorded, RDP and SFTP are not.
 
 The strip below an SSH terminal shows CPU, memory, network, uptime, users and disks of a
 Linux server. Nothing is installed there. It uses the open connection where possible.
-If the server refuses that, press Separate login. F2 → Monitoring turns it off or changes the values and
-the interval.
+If the server refuses that, press Separate login. F2 → Monitoring turns it off or changes
+the values and the interval. Users and disks refresh every ten seconds.
 
 ## Clusters
 
@@ -292,8 +297,9 @@ To try something without touching your data:
 
 ## Troubleshooting
 
-- **SFTP does not open:** run `bash check-sftp.sh user@server`. It tests the same way in
-  a terminal and changes nothing.
+- **SFTP does not open:** the line below the lists says why, and its tooltip has the full
+  text from SSH. If that does not help, run `bash check-sftp.sh user@server`. It tests the
+  same way in a terminal and changes nothing.
 - **A folder stays mounted after a crash:** find it with `findmnt -t fuse.sshfs` and
   unmount that path with `fusermount3 -u`. Never delete a mounted folder.
 - **Another RDP client window:** choose the client under Protocol Options, or start with

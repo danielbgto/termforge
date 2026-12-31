@@ -3,6 +3,33 @@
 Each release lists what changed for users. Versions before 0.31.0 were private test
 versions and were not published.
 
+## 0.32.0 · 2026-12-31
+
+Files (SFTP)
+- Columns for size, date, permissions and owner. Click a title to sort. Right-click a
+  title to choose the columns.
+- Folders with many thousands of files open at once. Refresh keeps your place and your
+  selection.
+- Many small files upload and download much faster, most of all over a slow line. Large
+  downloads are faster too.
+- Links show where they lead. A link to a folder opens it.
+- A failed login shows the reason from SSH. Closing the tab also ends a login that still
+  waits for a password.
+- The SFTP button offers the selected connection if the tab on screen has no server.
+- The question about an existing file names the exact folder.
+- Symbols of text, audio and video files are easy to see with a dark Breeze theme.
+
+Less work for the processor, which saves battery
+- Tabs without new output need no processor time. Monitoring needs much less.
+- RDP transfers and draws only the parts of the picture that changed.
+- Monitoring starts far fewer programs on the server. Users and disks refresh every ten
+  seconds.
+
+Other
+- Endless colour codes in the output no longer fill the memory.
+- A row no longer stays coloured after a right click or a drag.
+- TermForge needs GTK 4.12 or newer.
+
 ## 0.31.9 · 2026-12-30
 
 Logins

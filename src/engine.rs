@@ -27,8 +27,8 @@ impl Engine {
     fn name(self)->&'static str {match self {Self::Plain=>"no highlighting",Self::ChromaTerm=>"ChromaTerm",_=>"Rust"}}
 }
 
-// Open Rust sessions read one character from a private file. Without the file,
-// or if it cannot be read, they stay as they are.
+// Open Rust sessions read one character from a private file when a signal tells
+// them to. Without the file, or if it cannot be read, they stay as they are.
 pub const SWITCH:&str="TERMFORGE_HIGHLIGHT_SWITCH";
 pub fn read(path:&Path)->Option<bool> {
     match std::fs::read(path).ok()?.first()? {b'1'=>Some(true),b'0'=>Some(false),_=>None}
@@ -56,6 +56,7 @@ pub fn apply(cfg:&prefs::Settings)->Option<String> {
     let now=if !cfg.on("highlight_on") {Choice::Off} else {terminal::preferred_engine()};
     set(now);
     let result=publish(now!=Choice::Off);
+    terminal::nudge();
     refresh();
     if let Err(e)=result {return Some(format!("Open sessions keep their highlighting · {e}"));}
     (before!=now).then(||message(now,&terminal::engines()))

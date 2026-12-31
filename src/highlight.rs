@@ -402,6 +402,8 @@ impl Filter {
                     // Colour codes stay within the text. All others end it.
                     if !self.direct && !self.alternate {
                         self.marks.push((self.text.len(),std::mem::take(&mut self.held),self.own));
+                        // A stream of nothing but colour codes must not fill the memory.
+                        if self.marks.len()>=4096 {self.print(out,false);}
                         continue;
                     }
                 }
@@ -575,6 +577,18 @@ mod tests {
             filter.push(b"ERROR here\r\n",&mut out);
             assert!(out.starts_with(b"\x1b[") && out.len()>12);
         }
+    }
+    #[test]
+    fn endless_colour_codes() {
+        let raw=b"\x1b[31m\x1b[0m".repeat(50_000);
+        let mut filter=Filter::new(Rules::builtin());
+        let mut out=vec![];
+        for part in raw.chunks(8192) {
+            filter.push(part,&mut out);
+            assert!(filter.marks.len()<4096 && filter.held.len()<8);
+        }
+        filter.push(b"down\r\n",&mut out);
+        assert!(out.starts_with(&raw) && String::from_utf8_lossy(&out[raw.len()..]).contains("down\x1b[39m"));
     }
     #[test]
     fn a_costly_pattern_ends() {

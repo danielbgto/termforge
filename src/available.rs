@@ -2,7 +2,7 @@
 // with their toolbar buttons and entries in context menus.
 use crate::{detach,session::Remote,Ui};
 use gtk::{gio,glib,prelude::*};
-use std::cell::RefCell;
+use std::cell::{Cell,RefCell};
 
 type Check=Box<dyn Fn(&str)->bool>;
 thread_local! {
@@ -12,6 +12,7 @@ thread_local! {
 // A tab says which of its own actions work. Without an answer none do.
 pub fn provide(page:&impl IsA<gtk::Widget>,check:impl Fn(&str)->bool+'static) {
     PAGES.with(|p|p.borrow_mut().push((page.upcast_ref().downgrade(),std::rc::Rc::new(Box::new(check)))));
+    soon();
 }
 fn can(page:&gtk::Widget,id:&str)->bool {
     let check=PAGES.with(|p|{
@@ -67,6 +68,15 @@ pub fn reason(id:&str)->&'static str {
     }
 }
 
+// Something changed that can matter here. Several changes in a row need one look.
+pub fn soon() {
+    thread_local! {static QUEUED:Cell<bool>=const {Cell::new(false)};}
+    if QUEUED.with(|q|q.replace(true)) {return;}
+    glib::idle_add_local_once(||{
+        QUEUED.with(|q|q.set(false));
+        crate::zoom::with_owner(update);
+    });
+}
 pub fn update(ui:&Ui) {
     let selected=ui.selected();
     let row=row(selected.as_ref().map(|x|x.remote.as_ref()));

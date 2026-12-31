@@ -19,9 +19,15 @@ def run(args):
     poll=select.poll()
     poll.register(0,select.POLLIN|select.POLLHUP|select.POLLERR)
     child=subprocess.Popen(args,stdin=subprocess.DEVNULL)
+    # The end of either side wakes this up. Look regularly only on old kernels.
+    wait=None
+    try:
+        poll.register(os.pidfd_open(child.pid),select.POLLIN)
+    except (AttributeError,OSError):
+        wait=200
     try:
         while child.poll() is None:
-            if poll.poll(200):
+            if any(fd==0 for fd,_ in poll.poll(wait)):
                 break
         return child.returncode or 0
     finally:

@@ -63,6 +63,7 @@ src/available.rs
 src/archive.py
 src/asbru.py
 src/auth.rs
+src/canvas.rs
 src/catalog.rs
 src/conflict.rs
 src/ct.py
@@ -76,7 +77,9 @@ src/embedded.rs
 src/engine.rs
 src/export.rs
 src/files.rs
+src/files/copy.rs
 src/files/icons.rs
+src/files/list.rs
 src/files/manage.rs
 src/files/purge.rs
 src/files/queue.rs
@@ -106,6 +109,7 @@ src/removal.rs
 src/restore.py
 src/restore.rs
 src/session.rs
+src/sftp.rs
 src/shelf.rs
 src/smb.rs
 src/store.rs

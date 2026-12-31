@@ -131,6 +131,9 @@ def main():
                  "Turn off ChromaTerm and open a new tab.")
     if getattr(unix, 'fcntl', None) is fcntl:
         unix.fcntl = WindowSizeIO()
+    # It looks at the working directory four times per second. Nobody here needs that.
+    if callable(getattr(unix, 'create_cwd_watcher', None)):
+        unix.create_cwd_watcher = lambda pid: None
     if getattr(ct_module, 'os', None) is os and hasattr(ct_module, 'Config'):
         output = ct_module.os = OutputOS()
         base = ct_module.Config

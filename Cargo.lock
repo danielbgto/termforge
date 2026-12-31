@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "termforge"
-version = "0.31.9"
+version = "0.32.0"
 dependencies = [
  "cc",
  "encoding_rs",

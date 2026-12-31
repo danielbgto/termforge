@@ -10,7 +10,7 @@ if ! dpkg --compare-versions "$rust" ge 1.89; then
     echo "Rust $rust is too old, 1.89 is needed. Install a newer one from https://rustup.rs and try again." >&2
     exit 1
 fi
-pkg-config --print-errors --exists 'gtk4 >= 4.10' 'vte-2.91-gtk4 >= 0.72' webkitgtk-6.0 'freerdp3 >= 3.15' freerdp-client3 winpr3
+pkg-config --print-errors --exists 'gtk4 >= 4.12' 'vte-2.91-gtk4 >= 0.72' webkitgtk-6.0 'freerdp3 >= 3.15' freerdp-client3 winpr3
 desktop-file-validate packaging/io.github.danielbgto.TermForge.desktop
 version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]

@@ -76,19 +76,34 @@ assert monitor["controlpath"]==path and monitor["proxycommand"]=="/usr/bin/false
 assert monitor["batchmode"] in ("true","yes")
 print("OpenSSH private socket and monitor fallback configuration passed.")
 
-# Mount names with spaces, read by the same awk program as on the server.
-import re
-line=next(l for l in (src/"monitor.sh").read_text().splitlines() if "df -lP" in l)
-program=re.search(r"awk '(NR>1.*?)'\)",line).group(1)
+# Mount names with spaces, and what the script starts for each sample.
 table="""Filesystem 1024-blocks Used Available Capacity Mounted on
 /dev/sda1 100 10 90 10% /media/Data Disk
 /dev/sdb1 100 80 20 80% /media/Data  Archive
 //nas/my share 100 5 95 5% /mnt/100% full
 /dev/sdc1 100 50 50 50% /
 """
-shown=subprocess.check_output(["awk",program],input=table,text=True)
-assert shown=="/media/Data Disk 10%  /media/Data  Archive 80%  /mnt/100% full 5%  / 50%  ",shown
-print("Disk names with spaces passed.")
+import shutil, time
+versions={name:command for name,command in (("mawk","mawk"),("gawk","gawk"),("busybox","busybox awk"),("original-awk","original-awk"),("awk","awk"))
+          if shutil.which(name)}
+for name,command in versions.items():
+    with tempfile.TemporaryDirectory() as work:
+        work=pathlib.Path(work)
+        (work/"table").write_text(table)
+        real=shutil.which(command.split()[0])+command[len(command.split()[0]):]
+        for tool,body in (("df",f"cat {work}/table"),("who","printf 'ann pts/0\\nbob pts/1\\nann pts/2\\n'"),
+                          ("sleep",f"echo x >> {work}/sleeps; exec /bin/sleep 0.05"),("awk",f'exec {real} "$@"')):
+            (work/tool).write_text(f"#!/bin/sh\n[ {tool} = awk ] || echo {tool} >> {work}/started\n{body}\n")
+            (work/tool).chmod(0o755)
+        proc=subprocess.Popen(["/bin/sh",src/"monitor.sh","2","63"],stdout=subprocess.PIPE,env=dict(os.environ,PATH=f"{work}:"+os.environ["PATH"]))
+        rows=[proc.stdout.readline().decode().rstrip("\n").split("\t") for _ in range(11)]
+        proc.kill()
+        proc.wait()
+        assert all(r[7]=="/media/Data Disk 10%  /media/Data  Archive 80%  /mnt/100% full 5%  / 50%  " and r[6]=="Users ann bob" for r in rows),(name,rows)
+        started=(work/"started").read_text().split()
+        # Eleven samples: one process each to wait, and three times users and disks.
+        assert started.count("df")==started.count("who")==3 and 11<=started.count("sleep")<=12 and len(set(started))==3,(name,started)
+print("Disk names with spaces and few processes passed with "+", ".join(versions)+".")
 
 # FreeRDP remembers a certificate by address and port. A tunnel keeps its port.
 import socket

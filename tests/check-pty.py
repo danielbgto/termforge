@@ -1,6 +1,6 @@
 """Exercise the actual Rust worker from a PTY without a display or network."""
 from pathlib import Path
-import os, select, subprocess, tempfile, termios, time
+import os, select, signal, subprocess, tempfile, termios, time
 
 root = Path(__file__).resolve().parents[1]
 binary = Path(os.environ.get("CARGO_TARGET_DIR","target"))/os.environ.get("TF_TEST_PROFILE","debug")/"termforge"
@@ -105,6 +105,7 @@ finally:
 
 # The toolbar turns highlighting off and on in an open session. The same program
 # keeps running, all output arrives, and it does not see the private variable.
+# The signal is the one for a new window size, which can never end a program.
 rules.write_text("rules: [{regex: host, color: 'f#010203'}]\n")
 switch = Path(home.name)/'switch'
 switch.write_text('1')
@@ -121,7 +122,8 @@ try:
     # An empty or missing file changes nothing.
     for text,word in (('1',colour),('0',b'host'),('',b'host'),('1',colour),('',colour),(None,colour)):
         switch.unlink() if text is None else switch.write_text(text)
-        time.sleep(0.6)
+        proc.send_signal(signal.SIGWINCH)
+        time.sleep(0.2)
         data.clear()
         os.write(master,b'host\n')
         until(b'\n')
@@ -146,9 +148,43 @@ try:
         if len(data)>flips*20000:
             flips += 1
             switch.write_text(str(flips%2))
+            proc.send_signal(signal.SIGWINCH)
+    assert b'\x1b[4' not in data and 5000<data.count(b'\x1b[39m')<55000, data.count(b'\x1b[39m')
     plain = bytes(data).replace(b'\x1b[38;2;1;2;3m',b'').replace(b'\x1b[39m',b'')
     assert plain==b''.join(b'%d host\n'%i for i in range(1,60001))+b'done\n'
     print("Highlighting off and on in an open session passed.")
+finally:
+    proc.kill()
+    proc.wait()
+    os.close(master)
+    os.close(slave)
+
+# A quiet session uses no processor time. The program inside starts without blocked
+# signals. The end of the program counts, even if something in the background goes on.
+def switches(pid):
+    return int(Path(f'/proc/{pid}/status').read_text().split('\nvoluntary_ctxt_switches:')[1].split()[0])
+master, slave = os.openpty()
+termios.tcsetwinsize(slave,(27,92))
+data.clear()
+script = "grep SigBlk /proc/self/status; sleep 30 & echo quiet; read -r line; echo bye; exit 5"
+proc = subprocess.Popen([binary,"--termforge-highlight","/bin/sh","-c",script],stdin=slave,stdout=slave,stderr=slave,cwd=root,
+                        env=dict(env,TERMFORGE_HIGHLIGHT_SWITCH=str(switch)))
+try:
+    until(b'quiet')
+    assert b'SigBlk:\t0000000000000000' in data, data
+    time.sleep(0.5)
+    before = switches(proc.pid)
+    time.sleep(2)
+    assert switches(proc.pid)-before<=2, switches(proc.pid)-before
+    os.write(master,b'\n')
+    until(b'bye')
+    assert proc.wait(timeout=5)==5
+    # A signal can come before the session is ready for it.
+    for _ in range(25):
+        early = subprocess.Popen([binary,"--termforge-highlight","/bin/sh","-c","exit 6"],stdin=slave,stdout=slave,stderr=slave,cwd=root,env=env)
+        early.send_signal(signal.SIGWINCH)
+        assert early.wait(timeout=5)==6
+    print("Quiet sessions, the end of a program and early signals passed.")
 finally:
     proc.kill()
     proc.wait()

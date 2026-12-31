@@ -57,6 +57,7 @@ struct Leaf {
     retry:gtk::Button,
     state:Cell<State>,
     retried:Cell<bool>,
+    looking:Cell<bool>,
     started:Cell<Option<std::time::Instant>>,
     keys_after:Cell<Option<std::time::Instant>>,
     key_down:Cell<Option<u32>>,
@@ -198,7 +199,7 @@ impl Leaf {
         bar.append(&close);
         view.append(&bar);
         let monitor=spec.remote.as_ref().filter(|r|r.profile.monitor_active(r.rdp.is_some())).map(|r|crate::monitor::Strip::attach(&view,r));
-        let leaf=Rc::new(Self{generation:Cell::new(0),embed,local_pid:Cell::new(0),child:Cell::new(0),detected:RefCell::new(None),rec,recording:RefCell::new(None),engine:Cell::new(None),monitor,owner:Rc::downgrade(ws),view,term,label,marker,retry,state:Cell::new(State::Ended),retried:Cell::new(false),started:Cell::new(None),keys_after:Cell::new(None),key_down:Cell::new(None),spec});
+        let leaf=Rc::new(Self{generation:Cell::new(0),embed,local_pid:Cell::new(0),child:Cell::new(0),detected:RefCell::new(None),rec,recording:RefCell::new(None),engine:Cell::new(None),monitor,owner:Rc::downgrade(ws),view,term,label,marker,retry,state:Cell::new(State::Ended),retried:Cell::new(false),looking:Cell::new(false),started:Cell::new(None),keys_after:Cell::new(None),key_down:Cell::new(None),spec});
 
         let me=Rc::downgrade(&leaf);
         leaf.rec.connect_clicked(move |_|if let Some(p)=me.upgrade(){p.pause();});
@@ -232,8 +233,11 @@ impl Leaf {
         close.connect_clicked(move |_| {
             if let (Some(w),Some(p))=(owner.upgrade(),me.upgrade()) {w.close(&p);}
         });
-        let owner=Rc::downgrade(ws);
-        leaf.term.connect_contents_changed(move |_|if let Some(w)=owner.upgrade() {w.activity();});
+        let (owner,me)=(Rc::downgrade(ws),Rc::downgrade(&leaf));
+        leaf.term.connect_contents_changed(move |_|{
+            if let Some(w)=owner.upgrade() {w.activity();}
+            if let Some(p)=me.upgrade() {p.printed();}
+        });
         let focus=gtk::EventControllerFocus::new();
         let (owner,me)=(Rc::downgrade(ws),Rc::downgrade(&leaf));
         focus.connect_enter(move |_| {
@@ -300,19 +304,33 @@ impl Leaf {
             crate::popup(&p.term,x,y,&items);
         });
         leaf.term.add_controller(click);
-        if leaf.spec.icon=="local" {
-            let weak=Rc::downgrade(&leaf);
-            glib::timeout_add_local(std::time::Duration::from_millis(650),move ||{
-                let Some(p)=weak.upgrade() else {return glib::ControlFlow::Break};
-                p.detect_local();
-                glib::ControlFlow::Continue
-            });
-        }
         fleet::track(&leaf);
         LEAVES.with(|l|{let mut l=l.borrow_mut();l.retain(|w|w.strong_count()>0);l.push(Rc::downgrade(&leaf));});
         leaf
     }
 
+    fn nudge(&self) {
+        let pid=self.child.get();
+        // SAFETY: this signal ends no program, and the process has not been waited for.
+        if self.engine.get()==Some(Engine::Live) && pid>0 {unsafe {libc::kill(pid,libc::SIGWINCH);}}
+    }
+    // Something was printed. A moment later, look at what may have changed with it.
+    fn printed(self:&Rc<Self>) {
+        if self.looking.replace(true) {return;}
+        let weak=Rc::downgrade(self);
+        glib::timeout_add_local_once(std::time::Duration::from_millis(650),move ||{
+            let Some(p)=weak.upgrade() else {return};
+            p.looking.set(false);
+            if p.state.get()==State::Ended {return;}
+            // A local shell gets a new name when SSH starts or ends in it.
+            if p.spec.icon=="local" {p.detect_local();}
+            if p.recording.borrow().as_ref().is_some_and(|plan|plan.file("error").exists()) {
+                p.rec.set_label("Log error");
+                p.rec.set_sensitive(false);
+                p.rec.set_tooltip_text(Some("Recording failed. Check free space and directory permissions."));
+            }
+        });
+    }
     fn pause(&self) {
         if self.state.get()!=State::Running {return;}
         if let Some(plan)=self.recording.borrow().as_ref() {
@@ -325,7 +343,7 @@ impl Leaf {
             else if plan.logs {"● REC"} else {"● History"});
         self.rec.set_tooltip_text(Some("Click to pause or resume output and command history"));
     }
-    fn record(self:&Rc<Self>,args:&mut Vec<String>) {
+    fn record(&self,args:&mut Vec<String>) {
         self.recording.take();
         self.rec.set_visible(false);
         let local=self.spec.icon=="local";
@@ -342,18 +360,8 @@ impl Leaf {
         };
         self.indicate(&plan);
         self.rec.set_sensitive(true);
-        self.recording.replace(Some(plan.clone()));
-        let weak=Rc::downgrade(self);
-        glib::timeout_add_local(std::time::Duration::from_secs(1),move ||{
-            let Some(p)=weak.upgrade() else {return glib::ControlFlow::Break};
-            if p.state.get()==State::Ended || !p.recording.borrow().as_ref().is_some_and(|r|r.base==plan.base) {return glib::ControlFlow::Break;}
-            if plan.file("error").exists() {
-                p.rec.set_label("Log error");p.rec.set_sensitive(false);
-                p.rec.set_tooltip_text(Some("Recording failed. Check free space and directory permissions."));
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
-        });
+        self.recording.replace(Some(plan));
+        crate::available::soon();
     }
     fn detect_local(&self) -> Option<Remote> {
         let pid=self.local_pid.get();
@@ -508,6 +516,7 @@ impl Leaf {
                         if p.spec.icon=="local" {p.local_pid.set(pid.0);}
                         p.started.set(Some(std::time::Instant::now()));
                         p.update_state(State::Running);
+                        p.nudge();
                         let title=p.caption();
                         p.label.set_text(&title);
                         p.label.set_tooltip_text(Some(&title));
@@ -593,6 +602,7 @@ impl Workspace {
     }
 
     fn refresh_tab(&self) {
+        crate::available::soon();
         let Some(leaf)=self.current.borrow().upgrade() else {return};
         let (Some(tabs),Some(page))=(self.book(),self.page.upgrade()) else {return};
         let Some(tab)=tabs.tab_label(&page) else {return};
@@ -711,11 +721,11 @@ impl Workspace {
                     if visible.as_ref()==Some(&remote) {
                         crate::files::open(&tabs,&remote.title(),&remote);
                     } else {
-                        crate::files::confirm_host(&win,&tabs,&remote);
+                        crate::files::confirm_host(&win,&tabs,&remote,&remote.title());
                     }
                 } else if let Some(remote)=sftp_target(p.state.get(),p.spec.remote.as_ref()) {
-                    crate::files::confirm_host(&win,&tabs,remote);
-                } else {
+                    crate::files::confirm_host(&win,&tabs,remote,&remote.title());
+                } else if !crate::files::ask_selected(&win,&tabs) {
                     let _=gtk::prelude::WidgetExt::activate_action(&win,"win.sftp-other",None);
                 }
             },
@@ -862,6 +872,9 @@ impl Leaf {
     }
     fn active_engine(&self)->Option<Engine> {self.engine.get().filter(|_|self.state.get()!=State::Ended)}
 }
+// The switch for highlighting has changed. The signal for a new window size makes a
+// session read it. All other programs only look at their size, or ignore it.
+pub fn nudge() {for p in leaves() {p.nudge();}}
 fn leaves()->Vec<Rc<Leaf>> {LEAVES.with(|l|l.borrow().iter().filter_map(|w|w.upgrade()).collect())}
 // The highlighters of all open sessions.
 pub fn engines()->Vec<Engine> {leaves().iter().filter_map(|p|p.active_engine()).collect()}

@@ -1,3 +1,4 @@
+mod canvas;
 mod embedded;
 mod smb;
 mod vnc;
@@ -40,6 +41,7 @@ mod detach;
 mod drawer;
 mod tip;
 mod session;
+mod sftp;
 mod shelf;
 mod ssh_options;
 use gtk::{gio, glib, prelude::*, Orientation::{Horizontal, Vertical}};
@@ -102,6 +104,13 @@ fn popup(parent:&impl IsA<gtk::Widget>, x:f64, y:f64, entries:&[(&str,&str)]) {
         glib::idle_add_local_once(move || pop.unparent());
     });
     menu.popup();
+    release(parent,x,y);
+}
+// A menu or a drag gets the release of the button. The row below would then stay
+// coloured as pressed until the next click on it.
+fn release(parent:&impl IsA<gtk::Widget>,x:f64,y:f64) {
+    let mut part=parent.pick(x,y,gtk::PickFlags::DEFAULT);
+    while let Some(w)=part {w.unset_state_flags(gtk::StateFlags::ACTIVE);part=w.parent();}
 }
 
 fn tool(id:&str,icon:&str,label:&str,show:bool)->gtk::Button {
@@ -187,6 +196,7 @@ impl Ui {
         self.objects.replace((0..index.items.len()).map(glib::BoxedAnyObject::new).collect());
         self.index.replace(index);
         self.filter_rows(select,true);
+        available::soon();
     }
 
     fn filter_rows(&self,select:Option<i64>,rebuild:bool){
@@ -369,6 +379,7 @@ impl Ui {
                 history.retain(|id|*id!=item.id);
                 history.insert(0,item.id);
                 history.truncate(prefs::Settings::load(self).get("history_limit") as usize);
+                available::soon();
             }
             if r.target.starts_with("smb://") {
                 if transfer {self.note.set_text("SFTP requires an SSH profile.");}
@@ -953,7 +964,7 @@ fn build(app: &gtk::Application) {
     icons::apply_override();
     if let Some(display)=gtk::gdk::Display::default() {
         let css=gtk::CssProvider::new();
-        css.load_from_data("scrollbar slider { margin: 0; min-height: 8px; min-width: 8px; }
+        css.load_from_string("scrollbar slider { margin: 0; min-height: 8px; min-width: 8px; }
             image.tf-web {color: #42b7e5;}
             listview > row:selected image.tf-web, listview > row:hover image.tf-web {color: inherit;}
             .tf-broadcast {box-shadow: inset 0 -3px #f28a25;}
@@ -984,6 +995,15 @@ fn build(app: &gtk::Application) {
             label.tf-ended {color: #ef5964; font-weight: bold;}
             label.tf-partial {color: #e29a32; font-weight: bold;}
             button.tf-file-button {padding-left: 7px; padding-right: 7px;}
+            columnview.tf-files > listview > row > cell {padding: 0;}
+            .tf-file-pane scrollbar trough {margin: 1px;}
+            .tf-file-pane scrollbar slider {border: 2px solid transparent;}
+            columnview.tf-files > listview > row > cell > box {padding: 6px 8px;}
+            columnview.tf-files > listview > row:selected .dim-label {opacity: 1;}
+            columnview.tf-files > listview > row:hover:not(:selected) {background-color: alpha(currentColor,0.08); background-image: none; color: inherit;}
+            columnview.tf-files > header > button sort-indicator {min-width: 16px; min-height: 16px;}
+            columnview.tf-files > header > button sort-indicator.ascending {-gtk-icon-source: -gtk-icontheme(\"pan-up-symbolic\");}
+            columnview.tf-files > header > button sort-indicator.descending {-gtk-icon-source: -gtk-icontheme(\"pan-down-symbolic\");}
             .tf-colour image.tf-file-blue {color: #589de8;}
             .tf-colour image.tf-file-teal {color: #29b6a6;}
             .tf-colour image.tf-file-amber {color: #f39940;}
@@ -1306,7 +1326,7 @@ fn build(app: &gtk::Application) {
                     "connect" => u.activate(false),
                     "sftp-selected" => u.activate(true),
                     "sftp-other" => u.editor("sftp-other"),
-                    "sftp" => u.editor("sftp-other"),
+                    "sftp" => if !files::ask_selected(&w,&u.tabs) {u.editor("sftp-other");},
                     "new" | "folder" | "quick" | "edit" | "duplicate" | "delete" => u.editor(id),
                     "preferences"=>desktop.edit(&w),
                     "move-panel"=>{

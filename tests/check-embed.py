@@ -42,20 +42,38 @@ int main(void) {
     assert(tf_dimensions(200,200) && tf_dimensions(3840,2160));
     assert(!tf_dimensions(199,200) && !tf_dimensions(3840,2161));
     static unsigned char pixels[200][804];
-    for (unsigned i=0;i<200;i++) {
-        memset(pixels[i],i,800);
-        memset(pixels[i]+800,255,4);
-    }
+    for (unsigned y=0;y<200;y++) for (unsigned i=0;i<804;i++) pixels[y][i]=i<800 ? y*7+i*13:255;
     const unsigned char text[]={65,0,0,0};
-    assert(!tf_frame(1,200,200,pixels[0],799,0,NULL,0));
-    assert(!tf_frame(1,200,200,NULL,0,0,text,3));
-    assert(!tf_frame(1,200,200,NULL,0,TF_PICTURE,text,0));
-    assert(!tf_frame(1,200,200,NULL,0,TF_PICTURE,text,MAX_PICTURE+1));
+    const TfParts all={.part={{0,0,200,200}},.count=1},two={.part={{10,20,3,2},{197,199,3,1}},.count=2},outside={.part={{198,0,3,1}},.count=1};
+    assert(!tf_frame(1,200,200,pixels[0],799,&all,0,NULL,0));
+    assert(!tf_frame(1,200,200,pixels[0],804,&outside,0,NULL,0));
+    assert(!tf_frame(1,200,200,NULL,0,NULL,0,text,3));
+    assert(!tf_frame(1,200,200,NULL,0,NULL,TF_PICTURE,text,0));
+    assert(!tf_frame(1,200,200,NULL,0,NULL,TF_PICTURE,text,MAX_PICTURE+1));
     assert(!tf_cursor(1,385,1,0,0,text) && !tf_cursor(1,1,0,0,0,text) && !tf_cursor(1,1,1,0,0,NULL));
-    assert(tf_frame(1,200,200,&pixels[0][0],804,2,text,4));
-    assert(tf_frame(1,3840,2160,NULL,0,0,NULL,0));
-    assert(tf_frame(1,200,200,NULL,0,TF_PICTURE|TF_CURSOR,text,3));
+    assert(tf_frame(1,200,200,pixels[0],804,&all,2,text,4));
+    assert(tf_frame(1,3840,2160,NULL,0,NULL,0,NULL,0));
+    assert(tf_frame(1,200,200,pixels[0],804,&two,4,NULL,0));
+    assert(tf_frame(1,200,200,NULL,0,NULL,TF_PICTURE|TF_CURSOR,text,3));
     assert(tf_cursor(1,1,1,0,0,text));
+    // Changed parts: near ones become one, empty ones do not count, and many still fit.
+    TfParts p={.count=0};
+    tf_add(&p,(TfPart){0,0,10,10});
+    tf_add(&p,(TfPart){20,0,5,5});
+    assert(p.count==1 && p.part[0].w==25 && p.part[0].h==10);
+    tf_add(&p,(TfPart){300,300,1,1});
+    tf_add(&p,(TfPart){600,600,0,9});
+    assert(p.count==2);
+    for (int i=0;i<60;i++) {
+        TfPart n={(i*37%60)*60,(i*53%36)*60,5,5};
+        tf_add(&p,n);
+        int inside=0;
+        for (unsigned k=0;k<p.count;k++) {
+            TfPart o=p.part[k];
+            inside|=n.x>=o.x && n.y>=o.y && n.x+n.w<=o.x+o.w && n.y+n.h<=o.y+o.h;
+        }
+        assert(inside && p.count<=TF_PARTS);
+    }
     return 0;
 }
 ''')
@@ -65,17 +83,27 @@ int main(void) {
         proc=subprocess.Popen([test],stdout=child)
         child.close()
         with parent.makefile('rb') as data:
-            assert struct.unpack('>BHHI',data.read(9))==(3,200,200,4)
-            assert data.read(160000)==b''.join(bytes([row])*800 for row in range(200))
+            def part(x,y,w,h):
+                assert struct.unpack('>HHHH',data.read(8))==(x,y,w,h)
+                want=b''.join(bytes((row*7+i*13)&255 for i in range(x*4,(x+w)*4)) for row in range(y,y+h))
+                assert data.read(w*h*4)==want
+            assert struct.unpack('>BHHIH',data.read(11))==(3,200,200,4,1)
+            part(0,0,200,200)
             assert data.read(4)==bytes([65,0,0,0])
             assert struct.unpack('>BHHI',data.read(9))==(0,3840,2160,0)
+            assert struct.unpack('>BHHIH',data.read(11))==(5,200,200,0,2)
+            part(10,20,3,2)
+            part(197,199,3,1)
             assert struct.unpack('>BHHI',data.read(9))==(50,200,200,3)
             assert data.read(3+8+4)==bytes([65,0,0, 0,1,0,1,0,0,0,0, 65,0,0,0])
         assert proc.wait(timeout=5)==0
+    # WinPR never resets an event by itself. The session loop would not rest any more.
+    helper=(src/'native_rdp.c').read_text()
+    assert 'CreateEvent(NULL,TRUE,' in helper and 'CreateEvent(NULL,FALSE,' not in helper and 'ResetEvent(' in helper
     libs=['freerdp-client3','freerdp3','winpr3']
     if shutil.which('pkg-config') and subprocess.call(['pkg-config','--exists',*libs])==0:
         flags=subprocess.check_output(['pkg-config','--cflags',*libs],text=True).replace('-I','-isystem ').split()
         subprocess.run(['cc','-std=gnu11','-Werror=incompatible-pointer-types','-fsyntax-only',*flags,src/'native_rdp.c'],check=True)
     else:
         print('FreeRDP header check skipped (development packages unavailable).')
-print('Native launch, protected password pipe, external launch, Linux scancodes, padded pixels, clipboard framing and size limits passed.')
+print('Native launch, protected password pipe, external launch, Linux scancodes, changed parts of the picture, clipboard framing and size limits passed.')

@@ -17,8 +17,9 @@ GNOME, are not tested yet. Please [report](https://github.com/danielbgto/termfor
 - **SSH** in tabs and split panes, with jump hosts, tunnels, free OpenSSH options and
   a live strip for CPU, memory, network and disk. It uses your installed OpenSSH, so
   `~/.ssh/config`, keys and the agent work as usual.
-- **SFTP** with two panes, drag and drop, a transfer queue and clear questions before
-  anything is replaced or deleted.
+- **SFTP** with two panes, columns to sort, drag and drop, a transfer queue and clear
+  questions before anything is replaced or deleted. Fast with many small files, also over
+  slow lines.
 - **RDP** inside a tab or in its own window, with shared clipboard for text and
   pictures, dynamic resolution, the full keyboard and SSH jump hosts.
 - **Web pages** open in tabs next to your terminals, for example the web interface of a
@@ -79,7 +80,7 @@ bash build.sh
 ./target/debug/termforge
 ```
 
-TermForge needs GTK 4.10, VTE 0.72, FreeRDP 3.15, WebKitGTK 6.0 and Rust 1.89, or newer.
+TermForge needs GTK 4.12, VTE 0.72, FreeRDP 3.15, WebKitGTK 6.0 and Rust 1.89, or newer.
 These optional programs add features:
 
 | Program | For |

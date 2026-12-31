@@ -1,6 +1,6 @@
 """Offline regression checks for 0.27. No user database or live SSH login."""
 from pathlib import Path
-import tempfile, sqlite3, os, subprocess, sys, shutil, re
+import tempfile, sqlite3, os, subprocess, sys, shutil, re, time
 root=Path(__file__).resolve().parents[1]
 src=root/'src'
 store=(src/'store.rs').read_text()
@@ -54,12 +54,28 @@ with tempfile.TemporaryDirectory() as work:
     (folder/'ip').chmod(0o700)
     for nic in ('eno1','eno2'):
         (folder/'net'/nic/'device').mkdir(parents=True)
-    (folder/'dev').write_text(''.join(f'{name}: {n} 0 0 0 0 0 0 0 {2*n} 0 0 0 0 0 0 0\n' for name,n in
-        [('lo',555),('eno1',30),('eno2',70),('bond0',100),('docker0',101),('veth0',100)]))
-    script=(src/'monitor.sh').read_text().split('set -- $(snapshot)')[0]+'snapshot\n'
-    script=script.replace('/proc/net/dev',str(folder/'dev')).replace('/sys/class/net',str(folder/'net'))
-    env=dict(os.environ,PATH=work+':'+os.environ['PATH'],SSH_CONNECTION='192.0.2.1 12 192.0.2.2 22')
-    for mode,name,n in [(0,'-',100),(1,'-',100),(2,'eno1',30),(2,'missing',0),(3,'-',401),(4,'-',555)]:
-        sample=subprocess.check_output(['sh','-c',script,'test','2','4',str(mode),name],env=env,text=True).split()
-        assert list(map(int,sample[4:6]))==[n,n*2],(mode,name,sample)
+    # The program that waits between two samples moves all counters on, by one second.
+    nics=[('lo',555),('eno1',30),('eno2',70),('bond0',100),('docker0',101),('veth0',100)]
+    counters=lambda k:''.join(f'{name}: {5+k*(n<<20)} 0 0 0 0 0 0 0 {7+k*(2*n<<20)} 0 0 0 0 0 0 0\n' for name,n in nics)
+    (folder/'later').write_text(counters(1))
+    (folder/'sleep').write_text(f'#!/bin/sh\ncp {work}/later "$RUN/dev"\necho "11.00 1" > "$RUN/uptime"\nexec /bin/sleep 0.1\n')
+    (folder/'sleep').chmod(0o700)
+    for mode,name,n,used in [(0,'-',100,'bond0'),(1,'-',100,'eno1 eno2'),(2,'eno1',30,'eno1'),(2,'missing',0,'missing'),(3,'-',401,'ALL'),(4,'-',555,'lo')]:
+        run=Path(tempfile.mkdtemp(dir=folder))
+        (run/'dev').write_text(counters(0))
+        (run/'uptime').write_text('10.00 1\n')
+        script=(src/'monitor.sh').read_text()
+        for path,copy in (('/proc/net/dev',run/'dev'),('/sys/class/net',folder/'net'),('/proc/uptime',run/'uptime')):
+            assert path in script
+            script=script.replace(path,str(copy))
+        env=dict(os.environ,RUN=str(run),PATH=work+':'+os.environ['PATH'],SSH_CONNECTION='192.0.2.1 12 192.0.2.2 22')
+        sampler=subprocess.Popen(['sh','-c',script,'test','2','4',str(mode),name],env=env,text=True,stdout=subprocess.PIPE)
+        try:
+            shown=sampler.stdout.readline().split('\t')[4]
+        finally:
+            sampler.kill()
+            sampler.wait()
+        assert shown==(f'Down {n:.2f}  Up {2*n:.2f} MiB/s' if n else 'Down —  Up —')+' · '+used,(mode,name,shown)
+    # A leftover stub may still write.
+    time.sleep(0.3)
 print('SSH alias, WAL snapshot, schema rollback, width SQL, SQLite release gate and network selection passed.')

@@ -45,6 +45,40 @@ pub(super) fn check_dir(base:&Path, dir:&Path) -> Outcome<()> {
     Ok(())
 }
 
+// Follow the links in a path by hand. Read by this computer, a link on the server
+// would lead to a local file.
+pub(super) enum Place {Here(PathBuf),Elsewhere(String)}
+pub(super) fn follow(base:&Path, path:&Path, root:bool) -> Outcome<Place> {
+    let mut left:Vec<std::ffi::OsString>=path.strip_prefix(base).map_err(|_|"Outside the current mount")?
+        .iter().map(Into::into).rev().collect();
+    let mut at=base.to_owned();
+    let mut links=0;
+    while let Some(part)=left.pop() {
+        if part=="." || part=="/" {continue;}
+        if part==".." {
+            if at!=base {at.pop();} else if !root {return Err("The link leads out of the home folder. Open it from Root /".into());}
+            continue;
+        }
+        let next=at.join(&part);
+        let meta=fs::symlink_metadata(&next).map_err(|e|e.to_string())?;
+        if meta.is_symlink() {
+            links+=1;
+            if links>40 {return Err("Too many links in this path".into());}
+            let to=fs::read_link(&next).map_err(|e|e.to_string())?;
+            if to.is_absolute() {
+                if !root {
+                    let rest:PathBuf=std::iter::once(to.as_os_str()).chain(left.iter().rev().map(|p|p.as_os_str())).collect();
+                    return Ok(Place::Elsewhere(rest.to_string_lossy().into_owned()));
+                }
+                at=base.to_owned();
+            }
+            left.extend(to.iter().rev().map(Into::into));
+        } else if meta.is_dir() {at=next;}
+        else {return Err("This is a file, not a folder".into());}
+    }
+    Ok(Place::Here(at))
+}
+
 fn apply(op:Op, dir:&Path, item:Option<&Path>, text:&str) -> Outcome<()> {
     if op==Op::New || op==Op::Rename {
         if !safe_name(Path::new(text)) {return Err("Enter a single file or folder name".into());}
@@ -391,7 +425,7 @@ fn delete(b:&Rc<Browser>,i:usize,parent:&gtk::ApplicationWindow,dir:PathBuf,sele
     cancel.grab_focus();
 }
 
-pub(super) fn setup(b:&Rc<Browser>, i:usize, outer:&gtk::Box, scroll:&gtk::ScrolledWindow) {
+pub(super) fn setup(b:&Rc<Browser>, i:usize, outer:&gtk::Box) {
     let p=&b.panes[i];
     let row=gtk::Box::new(Horizontal,4);
     p.address.set_hexpand(true);
@@ -430,8 +464,7 @@ pub(super) fn setup(b:&Rc<Browser>, i:usize, outer:&gtk::Box, scroll:&gtk::Scrol
         if let Some(b)=weak.upgrade() {edit(&b,i,op);}
         glib::Propagation::Stop
     });
-    p.list.add_css_class("tf-files");
-    p.list.add_controller(keys);
+    p.list.view.add_controller(keys);
     let click=gtk::GestureClick::new();
     click.set_button(3);
     click.set_propagation_phase(gtk::PropagationPhase::Capture);
@@ -439,38 +472,38 @@ pub(super) fn setup(b:&Rc<Browser>, i:usize, outer:&gtk::Box, scroll:&gtk::Scrol
     click.connect_pressed(move |gesture,_,x,y| {
         let Some(b)=weak.upgrade() else {return};
         let list=&b.panes[i].list;
-        if let Some(row)=list.row_at_y(y as i32) {
-            if !row.is_selected() {list.unselect_all();list.select_row(Some(&row));}
-        } else {list.unselect_all();}
+        list.point(x,y);
         gesture.set_state(gtk::EventSequenceState::Claimed);
         let popup=gtk::Popover::new();
         menu(&b,i,&popup);
-        popup.set_parent(list);
-        popup.set_pointing_to(Some(&gdk::Rectangle::new(x as i32,y as i32,1,1)));
+        popup.set_parent(&list.scroll);
+        let at=list.rows.compute_point(&list.scroll,&gtk::graphene::Point::new(x as f32,y as f32)).unwrap_or_else(gtk::graphene::Point::zero);
+        popup.set_pointing_to(Some(&gdk::Rectangle::new(at.x() as i32,at.y() as i32,1,1)));
         popup.connect_closed(|pop| {let p=pop.clone();glib::idle_add_local_once(move || p.unparent());});
         popup.popup();
+        crate::release(&list.rows,x,y);
     });
-    p.list.add_controller(click);
+    p.list.rows.add_controller(click);
     let drag=gtk::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY);
     drag.set_propagation_phase(gtk::PropagationPhase::Capture);
     let weak=Rc::downgrade(b);
-    drag.connect_prepare(move |_,_,y| {
+    drag.connect_prepare(move |_,x,y| {
         let b=weak.upgrade()?;
         let p=&b.panes[i];
-        let row=p.list.row_at_y(y as i32)?;
-        if !row.is_selected() {p.list.unselect_all();p.list.select_row(Some(&row));}
+        if !p.list.point(x,y) {return None;}
+        crate::release(&p.list.rows,x,y);
         let data=gdk::FileList::from_array(&p.selection());
         Some(gdk::ContentProvider::for_value(&data.to_value()))
     });
-    p.list.add_controller(drag);
+    p.list.rows.add_controller(drag);
     let drop=gtk::DropTarget::new(gdk::FileList::static_type(),gdk::DragAction::COPY);
     let weak=Rc::downgrade(b);
     drop.connect_drop(move |_,v,_,_| {
         let (Some(b),Ok(data))=(weak.upgrade(),v.get::<gdk::FileList>()) else {return false};
         b.submit(data.files(),i)
     });
-    scroll.add_controller(drop);
+    p.list.scroll.add_controller(drop);
 }
 
 #[cfg(test)]
@@ -507,5 +540,28 @@ mod tests {
         assert!(check_dir(&dir,&dir.join("link")).is_err());
         fs::remove_file(dir.join("link")).unwrap();
         fs::remove_dir_all(dir).unwrap();
+    }
+    // The base stands for / or for the home folder on a server.
+    #[test]
+    fn links_stay_on_the_server() {
+        use std::os::unix::fs::symlink;
+        let dir=tempfile::tempdir().unwrap();
+        let base=dir.path();
+        fs::create_dir_all(base.join("usr/bin")).unwrap();
+        fs::create_dir_all(base.join("var/www/html")).unwrap();
+        fs::write(base.join("usr/file"),"").unwrap();
+        for (to,at) in [("usr/bin","bin"),("/var/www","site"),("../../usr","var/www/up"),("../..","usr/out"),("loop","loop"),("missing","broken")] {
+            symlink(to,base.join(at)).unwrap();
+        }
+        let go=|path:&str,root|match follow(base,&base.join(path),root) {
+            Ok(Place::Here(p))=>p.strip_prefix(base).unwrap().display().to_string(),
+            Ok(Place::Elsewhere(t))=>format!("elsewhere {t}"),
+            Err(_)=>"error".into(),
+        };
+        assert_eq!((go("bin",true),go("var/www/up/bin",true),go("site/html",true)),("usr/bin".into(),"usr/bin".into(),"var/www/html".into()));
+        // An absolute link leads to the folder on the server, never to one here.
+        assert_eq!((go("site/html",false),go("bin",false)),("elsewhere /var/www/html".into(),"usr/bin".into()));
+        assert_eq!((go("usr/out",true),go("usr/out",false)),("".into(),"error".into()));
+        for bad in ["loop","broken","usr/file","nothing"] {assert_eq!(go(bad,true),"error","{bad}");}
     }
 }

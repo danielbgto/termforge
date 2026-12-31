@@ -2,7 +2,7 @@
 use crate::{auth,session::Remote};
 use gtk::{glib,prelude::*};
 use std::{cell::{Cell,RefCell},io::{BufRead,BufReader,Read},process::{Child,Command,Stdio},
-          rc::Rc,sync::mpsc,thread,time::{Duration,Instant}};
+          rc::{Rc,Weak},sync::mpsc,thread,time::{Duration,Instant}};
 
 // A distinct socket for each launch, including splits and reconnects.
 struct Socket(String);
@@ -100,6 +100,36 @@ pub struct Strip {
     socket:RefCell<Option<Socket>>, separate:Cell<bool>,
     remote:Remote, label:gtk::Label, button:gtk::Button,
     child:RefCell<Option<Child>>,generation:Cell<u64>,
+    // Of the running collector: over the login of the terminal, may ask for a
+    // password, has sent something, and when that was.
+    shared:Cell<bool>, interactive:Cell<bool>, received:Cell<bool>, last:Cell<Instant>,
+}
+
+// The threads that read from the servers wake the main loop with their news. Each
+// collector has its own number, so news of an old one finds nobody.
+enum News {Line(String),End(&'static str)}
+thread_local! {
+    static STRIPS:RefCell<Vec<Weak<Strip>>>=const {RefCell::new(Vec::new())};
+    static NEXT:Cell<u64>=const {Cell::new(0)};
+}
+fn deliver(run:u64,news:News) {
+    let strip=STRIPS.with(|all|{
+        all.borrow_mut().retain(|s|s.strong_count()>0);
+        all.borrow().iter().filter_map(Weak::upgrade).find(|s|s.generation.get()==run)
+    });
+    let Some(s)=strip else {return};
+    match news {
+        News::Line(line)=>if let Some((markup,text))=render(&line) {
+            s.received.set(true);
+            s.last.set(Instant::now());
+            if s.label.label()!=markup {
+                s.label.set_markup(&markup);
+                s.label.set_tooltip_text(Some(&text));
+            }
+        },
+        News::End(message)=>if (s.shared.get() && !s.received.get()) || s.interactive.get() {s.offer_login(message);}
+            else {s.stop(message);},
+    }
 }
 
 fn asks(r:&Remote)->bool {
@@ -121,7 +151,9 @@ impl Strip {
         row.append(&button);
         view.append(&row);
         button.set_sensitive(false);
-        let strip=Rc::new(Self{socket:RefCell::new(None),separate:Cell::new(false),remote:remote.clone(),label,button,child:RefCell::new(None),generation:Cell::new(0)});
+        let strip=Rc::new(Self{socket:RefCell::new(None),separate:Cell::new(false),remote:remote.clone(),label,button,child:RefCell::new(None),generation:Cell::new(0),
+            shared:Cell::new(false),interactive:Cell::new(false),received:Cell::new(false),last:Cell::new(Instant::now())});
+        STRIPS.with(|all|all.borrow_mut().push(Rc::downgrade(&strip)));
         let weak=Rc::downgrade(&strip);
         strip.button.connect_clicked(move |_|if let Some(s)=weak.upgrade() {
             if s.child.borrow().is_some() {s.stop("Monitoring paused");}
@@ -153,7 +185,7 @@ impl Strip {
         self.button.set_sensitive(true);
     }
     pub fn stop(&self,message:&str) {
-        self.generation.set(self.generation.get().wrapping_add(1));
+        self.generation.set(NEXT.with(|n|{n.set(n.get()+1);n.get()}));
         if let Some(mut child)=self.child.take() {
             let _=child.kill();
             thread::spawn(move ||{let _=child.wait();});
@@ -232,7 +264,7 @@ impl Strip {
         });
         self.child.replace(Some(child));
         self.button.set_label("Pause");
-        let (tx,rx)=mpsc::sync_channel(2);
+        let run=self.generation.get();
         thread::spawn(move ||{
             let mut reader=BufReader::new(stdout);
             loop {
@@ -242,41 +274,29 @@ impl Strip {
                     Ok(_) if bytes.last()!=Some(&b'\n')=>break,
                     _=>{bytes.pop();}
                 }
-                let line=String::from_utf8_lossy(&bytes);
-                if line.starts_with("TF18\t") && tx.send(line.into_owned()).is_err() {break;}
+                let line=String::from_utf8_lossy(&bytes).into_owned();
+                if !line.starts_with("TF18\t") {continue;}
+                glib::idle_add_once(move ||deliver(run,News::Line(line)));
+                // The script sends one line in two seconds. A flood must not fill the queue.
+                thread::sleep(Duration::from_millis(250));
             }
+            // What SSH says can come a little later.
+            let message=reason.recv_timeout(Duration::from_secs(5)).unwrap_or("Monitor disconnected");
+            glib::idle_add_once(move ||deliver(run,News::End(message)));
         });
-        let generation=self.generation.get();
+        self.shared.set(shared);
+        self.interactive.set(!shared && interactive);
+        self.received.set(false);
+        self.last.set(Instant::now());
+        self.watch(run);
+    }
+    // Look once for a connection that hangs, when it would be time for that.
+    fn watch(self:&Rc<Self>,run:u64) {
+        let limit=Duration::from_secs(45+u64::from(self.remote.profile.monitor_interval())*2);
         let weak=Rc::downgrade(self);
-        let mut last=Instant::now();
-        let mut received=false;
-        glib::timeout_add_local(Duration::from_millis(300),move ||{
-            let Some(s)=weak.upgrade() else {return glib::ControlFlow::Break};
-            if s.generation.get()!=generation {return glib::ControlFlow::Break;}
-            match rx.try_recv() {
-                Ok(line)=>if let Some((markup,text))=render(&line) {
-                    received=true;
-                    last=Instant::now();
-                    s.label.set_markup(&markup);
-                    s.label.set_tooltip_text(Some(&text));
-                },
-                Err(mpsc::TryRecvError::Disconnected)=>{
-                    let message=match reason.try_recv() {
-                        Ok(msg)=>msg,
-                        Err(mpsc::TryRecvError::Empty) if last.elapsed().as_secs()<5=>return glib::ControlFlow::Continue,
-                        _=>"Monitor disconnected",
-                    };
-                    if (shared && !received) || (!shared && interactive) {s.offer_login(message);}
-                    else {s.stop(message);}
-                    return glib::ControlFlow::Break;
-                }
-                _=>()
-            }
-            if last.elapsed().as_secs()>45+u64::from(s.remote.profile.monitor_interval())*2 {
-                s.stop("Monitor timed out · check SSH access");
-                return glib::ControlFlow::Break;
-            }
-            glib::ControlFlow::Continue
+        glib::timeout_add_local_once(limit.saturating_sub(self.last.get().elapsed())+Duration::from_secs(1),move ||{
+            let Some(s)=weak.upgrade().filter(|s|s.generation.get()==run) else {return};
+            if s.last.get().elapsed()>limit {s.stop("Monitor timed out · check SSH access");} else {s.watch(run);}
         });
     }
 }

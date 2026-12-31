@@ -4,7 +4,7 @@ cd "$(dirname "$0")"
 for tool in cargo rustc cc pkg-config ssh sftp sshfs fusermount3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool. See README.md" >&2; exit 1; }
 done
-pkg-config --print-errors --exists 'gtk4 >= 4.10' 'vte-2.91-gtk4 >= 0.72' webkitgtk-6.0 'freerdp3 >= 3.15' freerdp-client3 winpr3
+pkg-config --print-errors --exists 'gtk4 >= 4.12' 'vte-2.91-gtk4 >= 0.72' webkitgtk-6.0 'freerdp3 >= 3.15' freerdp-client3 winpr3
 rustc --version
 cargo --version
 pkg-config --modversion gtk4 vte-2.91-gtk4

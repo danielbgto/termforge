@@ -152,7 +152,7 @@ pub fn apply(choice:i32) {
     let theme=gtk::CssProvider::new();
     theme.load_named(base,dark.then_some("dark"));
     let colours=gtk::CssProvider::new();
-    colours.load_from_data(&complete(definitions(theme.to_str().as_str())));
+    colours.load_from_string(&complete(definitions(theme.to_str().as_str())));
     // Just above the user's own style sheet.
     gtk::style_context_add_provider_for_display(&display,&colours,gtk::STYLE_PROVIDER_PRIORITY_USER+1);
     COLOURS.with(|c|c.replace(Some(colours)));

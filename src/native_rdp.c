@@ -32,7 +32,10 @@ typedef struct {
 } Pointer;
 typedef struct {
     rdpClientContext common;
-    BOOL dirty, caps, dynamic, share;
+    BOOL caps, dynamic, share;
+    BOOL asked_frame; // The window waits for the next change
+    TfParts parts; // What changed since the last picture
+    HANDLE news; // Another thread has something for the window
     BOOL broken; // Sending input failed
     BOOL ready, requested, again; // Clipboard: server started, asked, ask again
     UINT32 offered,wanted,local_kind,remote_kind; // Format, or 0
@@ -51,6 +54,13 @@ typedef struct {
 } View;
 
 static pthread_mutex_t lock=PTHREAD_MUTEX_INITIALIZER;
+
+// Call with the lock held. The session loop then answers the window.
+static void tell(View* v,BYTE status)
+{
+    v->status=status;
+    SetEvent(v->news);
+}
 
 static UINT advertise(View* v)
 {
@@ -111,7 +121,7 @@ static UINT acknowledged(CliprdrClientContext* c,const CLIPRDR_FORMAT_LIST_RESPO
 {
     if (reply->common.msgFlags & CB_RESPONSE_FAIL) {
         pthread_mutex_lock(&lock);
-        ((View*)c->custom)->status=4;
+        tell(c->custom,4);
         pthread_mutex_unlock(&lock);
     }
     return 0;
@@ -167,7 +177,7 @@ static UINT take_text(CliprdrClientContext* c,const CLIPRDR_FORMAT_DATA_RESPONSE
     pthread_mutex_lock(&lock);
     if (v->requested) {
         v->requested=FALSE;
-        v->status=4;
+        tell(v,4);
         if ((reply->common.msgFlags & CB_RESPONSE_OK) && reply->requestedFormatData &&
             (v->wanted==TEXT_FORMAT ? n>=2 && !(n&1) && n<=MAX_TEXT : n>40 && n<=MAX_PICTURE)) {
             BYTE* copy=malloc(n);
@@ -230,13 +240,32 @@ static void disconnected(void* ctx,const ChannelDisconnectedEventArgs* e)
 
 static BOOL begin_paint(rdpContext* c)
 {
-    c->gdi->primary->hdc->hwnd->invalid->null=TRUE;
+    HGDI_WND w=c->gdi->primary->hdc->hwnd;
+    w->invalid->null=TRUE;
+    w->ninvalid=0;
     return TRUE;
+}
+
+// The whole picture is new.
+static void all_new(View* v)
+{
+    rdpGdi* g=v->common.context.gdi;
+    v->parts.count=0;
+    if (g) tf_add(&v->parts,(TfPart){0,0,g->width,g->height});
 }
 
 static BOOL end_paint(rdpContext* c)
 {
-    if (!c->gdi->primary->hdc->hwnd->invalid->null) ((View*)c)->dirty=TRUE;
+    HGDI_WND w=c->gdi->primary->hdc->hwnd;
+    if (w->invalid->null) return TRUE;
+    int one=w->ninvalid<1 || w->ninvalid>TF_PARTS*4;
+    for (int i=0;i<(one ? 1:w->ninvalid);i++) {
+        HGDI_RGN r=one ? w->invalid:&w->cinvalid[i];
+        int left=r->x<0 ? 0:r->x,top=r->y<0 ? 0:r->y,right=r->x+r->w,bottom=r->y+r->h;
+        if (right>c->gdi->width) right=c->gdi->width;
+        if (bottom>c->gdi->height) bottom=c->gdi->height;
+        tf_add(&((View*)c)->parts,(TfPart){left,top,right-left,bottom-top});
+    }
     return TRUE;
 }
 
@@ -290,7 +319,7 @@ static BOOL resize(rdpContext* c)
     UINT32 w=freerdp_settings_get_uint32(c->settings,FreeRDP_DesktopWidth);
     UINT32 h=freerdp_settings_get_uint32(c->settings,FreeRDP_DesktopHeight);
     if (!tf_dimensions(w,h) || !gdi_resize(c->gdi,w,h)) return FALSE;
-    ((View*)c)->dirty=TRUE;
+    all_new((View*)c);
     return TRUE;
 }
 
@@ -320,7 +349,7 @@ static BOOL after(freerdp* f)
     pointer.New=pointer_new; pointer.Free=pointer_free; pointer.Set=pointer_set;
     pointer.SetNull=pointer_hide; pointer.SetDefault=pointer_normal; pointer.SetPosition=pointer_move;
     graphics_register_pointer(c->graphics,&pointer);
-    ((View*)c)->dirty=TRUE;
+    all_new((View*)c);
     return TRUE;
 }
 
@@ -331,8 +360,15 @@ static void finish(freerdp* f)
     if (f->context->gdi) gdi_free(f);
 }
 
+// Answer the window as soon as there is something new. A quiet desktop costs nothing.
 static BOOL send_frame(View* v,int fd)
 {
+    if (!v->asked_frame) return TRUE;
+    pthread_mutex_lock(&lock);
+    BOOL news=v->parts.count || v->cursor || v->status || v->remote;
+    pthread_mutex_unlock(&lock);
+    if (!news) return TRUE;
+    v->asked_frame=FALSE;
     rdpGdi* g=v->common.context.gdi;
     if (!g || !tf_dimensions(g->width,g->height) || !g->primary_buffer ||
         g->stride<(unsigned)g->width*4) return FALSE;
@@ -344,13 +380,12 @@ static BOOL send_frame(View* v,int fd)
     if (v->cursor) status|=TF_CURSOR;
     v->remote=NULL; v->remote_size=0; v->status=0;
     pthread_mutex_unlock(&lock);
-    BOOL ok=tf_frame(fd,g->width,g->height,v->dirty ? g->primary_buffer:NULL,
-                     g->stride,status,text,n);
+    BOOL ok=tf_frame(fd,g->width,g->height,g->primary_buffer,g->stride,&v->parts,status,text,n);
     free(text);
     if (ok && v->cursor)
         ok=tf_cursor(fd,v->cursor_w,v->cursor_h,v->cursor_x,v->cursor_y,v->cursor_pixels);
     v->cursor=FALSE;
-    v->dirty=FALSE;
+    v->parts.count=0;
     return ok;
 }
 
@@ -414,7 +449,7 @@ static BOOL command(View* v,FILE* stream)
     if (!fgets(line,sizeof(line),stream) || !strchr(line,'\n')) return FALSE;
     int count=sscanf(line+1,"%u %u",&a,&b);
     switch (line[0]) {
-        case 'F': return send_frame(v,fileno(stream));
+        case 'F': v->asked_frame=TRUE; return TRUE;
         case 'M':
             if (count!=2 || a>=3840 || b>=2160) return FALSE;
             v->x=a; v->y=b;
@@ -440,14 +475,14 @@ static BOOL command(View* v,FILE* stream)
             free(v->local); v->local=text; v->local_size=a;
             v->local_kind=picture ? PICTURE_FORMAT : TEXT_FORMAT;
             // 12: the server did not start its clipboard. clip_ready offers the text later.
-            v->status=!v->ready ? 12 : !advertise(v) ? 8 : 4;
+            tell(v,!v->ready ? 12 : !advertise(v) ? 8 : 4);
             pthread_mutex_unlock(&lock);
             return TRUE;
         }
         case 'G':
             pthread_mutex_lock(&lock);
-            if (!v->ready) v->status=12;
-            else if (!request(v)) v->status=4;
+            if (!v->ready) tell(v,12);
+            else if (!request(v)) tell(v,4);
             pthread_mutex_unlock(&lock);
             return TRUE;
         default: return FALSE;
@@ -482,7 +517,7 @@ static BOOL again(rdpContext* c)
     fprintf(stderr,"Connection lost. Trying to reconnect.\n");
     if (!client_auto_reconnect_ex(c->instance,still_wanted)) return FALSE;
     fprintf(stderr,"Connected again.\n");
-    ((View*)c)->dirty=TRUE;
+    all_new((View*)c);
     ((View*)c)->broken=FALSE;
     return TRUE;
 }
@@ -498,7 +533,7 @@ static int ended(rdpContext* c)
     return info==ERRINFO_SUCCESS || info>12;
 }
 
-static int session(rdpContext* c,FILE* stream)
+static int session(rdpContext* c,FILE* stream,HANDLE window)
 {
     struct pollfd sock={.fd=fileno(stream),.events=POLLIN};
     for (;;) {
@@ -507,10 +542,15 @@ static int session(rdpContext* c,FILE* stream)
             continue;
         }
         HANDLE handles[64];
-        DWORD n=freerdp_get_event_handles(c,handles,64);
-        if (!n || n>64) return 1;
-        DWORD result=WaitForMultipleObjects(n,handles,FALSE,8);
+        DWORD n=freerdp_get_event_handles(c,handles,62);
+        if (!n || n>62) return 1;
+        handles[n++]=window;
+        handles[n++]=((View*)c)->news;
+        // Everything here wakes the loop. The time limit is only a safety net.
+        DWORD result=WaitForMultipleObjects(n,handles,FALSE,1000);
         if (result==WAIT_FAILED) return 1;
+        // Before the news is read, so nothing gets lost. WinPR never resets it.
+        ResetEvent(((View*)c)->news);
         if (result!=WAIT_TIMEOUT && !freerdp_check_event_handles(c)) {
             if (again(c)) continue;
             return ended(c);
@@ -527,6 +567,7 @@ static int session(rdpContext* c,FILE* stream)
             if (freerdp_error_info(c->instance)!=ERRINFO_SUCCESS || !again(c)) return ended(c);
         }
         layout((View*)c);
+        if (!send_frame((View*)c,sock.fd)) return 0;
     }
 }
 
@@ -546,8 +587,12 @@ int tf_rdp_worker(const char* path,int argc,char** argv)
     ep.Version=RDP_CLIENT_INTERFACE_VERSION;
     ep.Size=sizeof(RDP_CLIENT_ENTRY_POINTS_V1);
     ep.ContextSize=sizeof(View);
+    HANDLE window=CreateFileDescriptorEvent(NULL,FALSE,FALSE,fd,WINPR_FD_READ);
+    HANDLE news=CreateEvent(NULL,TRUE,FALSE,NULL);
+    if (!window || !news) {fclose(stream);return 1;}
     rdpContext* c=freerdp_client_context_new(&ep);
     if (!c) {fclose(stream);return 1;}
+    ((View*)c)->news=news;
     freerdp* f=c->instance;
     ((View*)c)->fd=fd;
     f->PreConnect=before;
@@ -560,7 +605,7 @@ int tf_rdp_worker(const char* path,int argc,char** argv)
     if (freerdp_client_settings_parse_command_line(c->settings,argc,argv,FALSE)<0) {
         fprintf(stderr,"FreeRDP rejected the connection options. Review RDP settings.\n");
     } else if (freerdp_connect(f)) {
-        rc=session(c,stream);
+        rc=session(c,stream,window);
         if (!freerdp_disconnect(f)) rc=1;
     } else {
         fprintf(stderr,"RDP connection failed.\n");
@@ -570,6 +615,8 @@ int tf_rdp_worker(const char* path,int argc,char** argv)
     free(((View*)c)->remote);
     free(((View*)c)->cursor_pixels);
     freerdp_client_context_free(c);
+    CloseHandle(news);
+    CloseHandle(window);
     fclose(stream);
     return rc;
 }

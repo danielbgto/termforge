@@ -5,7 +5,7 @@ cd "$(dirname "$0")"
 for tool in cargo rustc cc pkg-config rpmbuild rpm desktop-file-validate tar gzip ssh python3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool. See README.md." >&2; exit 1; }
 done
-pkg-config --print-errors --exists 'gtk4 >= 4.10' 'vte-2.91-gtk4 >= 0.72' webkitgtk-6.0 'freerdp3 >= 3.15' freerdp-client3 winpr3
+pkg-config --print-errors --exists 'gtk4 >= 4.12' 'vte-2.91-gtk4 >= 0.72' webkitgtk-6.0 'freerdp3 >= 3.15' freerdp-client3 winpr3
 desktop-file-validate packaging/io.github.danielbgto.TermForge.desktop
 version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["package"]["version"])')
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]

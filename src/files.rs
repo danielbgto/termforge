@@ -1,196 +1,128 @@
+mod copy;
 mod icons;
+mod list;
 mod manage;
 mod purge;
 mod queue;
 use queue::Job;
 // Each tab owns its actions. Worker threads never access GTK widgets.
 use gtk::{gdk, gio, glib, prelude::*, Orientation::{Horizontal, Vertical}};
-use std::{cell::{Cell, RefCell}, rc::Rc, path::Path, time::Duration, sync::mpsc};
-use crate::{padded, session::Remote};
+use std::{cell::{Cell, RefCell}, ffi::OsString, future::Future, rc::Rc, path::{Path,PathBuf}, pin::Pin,
+    sync::{mpsc,Arc,Mutex}, task::{Context,Poll,Waker}, time::Duration};
+use crate::{conflict::{self,Choice,Question}, mount::Mount, padded, session::Remote};
 
 type Outcome<T> = Result<T, String>;
-const ATTRS: &str = "standard::name,standard::type,standard::size,standard::is-symlink";
-const NOFOLLOW: gio::FileQueryInfoFlags = gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS;
-
-use crate::mount::Mount;
-use crate::conflict::{self,Choice,Question};
-use std::sync::Arc;
-
-struct Entry {
-    file: gio::File,
-    name: String,
-    folder: bool,
-    size: i64,
-    link: bool,
-}
 
 fn safe_name(path: &Path) -> bool {
     path.file_name() == Some(path.as_os_str()) && !path.as_os_str().is_empty()
 }
 
-fn read_dir(dir: &gio::File, cancel: &gio::Cancellable) -> Outcome<Vec<Entry>> {
-    let iter = dir.enumerate_children(ATTRS, NOFOLLOW, Some(cancel)).map_err(|e|e.to_string())?;
-    let mut entries = vec![];
-    while let Some(info) = iter.next_file(Some(cancel)).map_err(|e|e.to_string())? {
-        let name = info.name();
-        if !safe_name(&name) {return Err("Invalid directory entry".into());}
-        entries.push(Entry {file:dir.child(&name), name:name.to_string_lossy().into_owned(),
-            folder:info.file_type()==gio::FileType::Directory, size:info.size(),
-            link:info.is_symlink() || info.file_type()==gio::FileType::SymbolicLink});
-    }
-    entries.sort_by_cached_key(|e| (!e.folder,e.name.to_lowercase()));
-    Ok(entries)
-}
-
-#[derive(Default)]
-struct CopyReport {
-    copied:usize,merged:usize,links:usize,errors:usize,details:Vec<String>,
-}
-impl CopyReport {
-    fn record(&mut self,file:&gio::File,reason:&str) {
-        if self.details.len()<200 {
-            self.details.push(format!("{} · {reason}",file.parse_name()));
-        } else if self.details.len()==200 {self.details.push("Additional entries omitted".into());}
-    }
-    fn recover(&mut self,file:&gio::File,error:String,cancel:&gio::Cancellable,mount:Option<&Mount>)->Outcome<()> {
-        if cancel.is_cancelled() || error=="Transfer stopped by user" || error=="Lost SSHFS mount" {return Err(error);}
-        if mount.is_some_and(|m|!m.live()){return Err("Lost SSHFS mount".into());}
-        self.errors+=1;
-        self.record(file,&error);
-        Ok(())
+// The result of a thread. It wakes the main loop, so nothing has to look for it.
+struct Later<T>(Arc<Mutex<(Option<T>,Option<Waker>)>>);
+impl<T> Future for Later<T> {
+    type Output=T;
+    fn poll(self:Pin<&mut Self>,cx:&mut Context<'_>)->Poll<T> {
+        let mut now=self.0.lock().unwrap_or_else(|e|e.into_inner());
+        if let Some(value)=now.0.take() {return Poll::Ready(value);}
+        now.1=Some(cx.waker().clone());
+        Poll::Pending
     }
 }
-
-#[cfg(test)]
-fn transfer(src: &gio::File, dest: &gio::File, cancel: &gio::Cancellable,
-            depth: usize, progress: &mpsc::Sender<String>,
-            choose: &mut dyn FnMut(std::path::PathBuf,i64,u64)->Choice) -> Outcome<()> {
-    copy_entry(src,dest,cancel,depth,progress,choose,&mut CopyReport::default(),None)
-}
-
-fn copy_entry(src: &gio::File, dest: &gio::File, cancel: &gio::Cancellable,
-            depth: usize, progress: &mpsc::Sender<String>,
-            choose: &mut dyn FnMut(std::path::PathBuf,i64,u64)->Choice,
-            stats:&mut CopyReport, mount:Option<&Mount>) -> Outcome<()> {
-    if cancel.is_cancelled(){return Err("Cancelled".into());}
-    if depth > 100 {return Err("Folder nesting limit exceeded".into());}
-    let name = src.basename().filter(|n|safe_name(n)).ok_or("Invalid source name")?;
-    let out = dest.child(&name);
-    let meta = src.query_info(ATTRS,NOFOLLOW,Some(cancel)).map_err(|e|e.to_string())?;
-    if meta.is_symlink() || meta.file_type()==gio::FileType::SymbolicLink {
-        stats.links+=1;
-        stats.record(src,"Skipped symbolic link");
-        return Ok(());
-    }
-    let dir=dest.path().ok_or("Missing destination folder")?;
-    if !std::fs::symlink_metadata(&dir).map_err(|e|e.to_string())?.is_dir(){
-        return Err("Destination must be a real folder".into());
-    }
-    let label = name.to_string_lossy();
-    let _ = progress.send(format!("Copying {label}"));
-    match meta.file_type() {
-        gio::FileType::Directory => {
-            if dest.equal(src) || dest.has_prefix(src) || out.equal(src) {return Err("Destination is inside the source".into());}
-            if mount.is_some_and(|m|!m.live()){return Err("Lost SSHFS mount".into());}
-            let path=out.path().ok_or("Missing destination path")?;
-            match std::fs::symlink_metadata(&path){
-                Ok(existing) if existing.is_dir()=>stats.merged+=1,
-                Ok(_)=>return Err("Cannot merge into a link, file or special entry".into()),
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound=>
-                    out.make_directory(Some(cancel)).map_err(|e|format!("{label} · {e}"))?,
-                Err(e)=>return Err(e.to_string()),
-            }
-            for entry in read_dir(src,cancel)? {
-                if let Err(e)=copy_entry(&entry.file,&out,cancel,depth+1,progress,choose,stats,mount){
-                    stats.recover(&entry.file,e,cancel,mount)?;
-                }
-            }
-        }
-        gio::FileType::Regular => {
-            let mut last = -1;
-            let mut report = |done:i64,total:i64| {
-                if total > 0 {
-                    let pct = done.saturating_mul(100)/total;
-                    if pct != last {
-                        let _ = progress.send(format!("{label} · {pct}%"));
-                        last = pct;
-                    }
-                }
-            };
-            let path = out.path().ok_or("Missing destination path")?;
-            let upload=mount.filter(|m|path.starts_with(&m.path));
-            match std::fs::symlink_metadata(&path) {
-                Ok(old) if old.is_file() => {
-                    match choose(path.clone(),meta.size(),old.len()) {
-                        Choice::Skip | Choice::SkipAll => return Ok(()),
-                        Choice::Stop => return Err("Transfer stopped by user".into()),
-                        Choice::KeepBoth => {
-                            let saved = conflict::keep_both(src,&path,upload,cancel,&mut report)
-                                .map_err(|e|format!("{label} · {e}"))?;
-                            let _ = progress.send(format!("Saved as {}",saved.file_name().unwrap_or_default().to_string_lossy()));
-                        }
-                        Choice::Replace | Choice::ReplaceAll => {
-                            let input = src.path().ok_or("Missing source path")?;
-                            conflict::replace(&input,&path,&old,upload.is_some(),cancel,&mut report)
-                                .map_err(|e|format!("{label} · {e}"))?;
-                        }
-                    }
-                }
-                Ok(_) => return Err(format!("{label} · cannot overwrite a folder, link or special file")),
-                Err(e) if e.kind()==std::io::ErrorKind::NotFound => {
-                    conflict::create(src,&path,upload,cancel,&mut report)
-                        .map_err(|e|format!("{label} · {e}"))?;
-                }
-                Err(e) => return Err(format!("{label} · {e}")),
-            }
-            stats.copied+=1;
-        }
-        _ => return Err(format!("Unsupported file type · {label}")),
-    }
-    Ok(())
-}
-
+// Do some work in a thread, then call `finish` in the main loop.
 pub(crate) fn worker<T: Send+'static>(work: impl FnOnce()->Outcome<T> + Send+'static,
                            finish: impl FnOnce(Outcome<T>)+'static) {
-    let (tx,rx) = mpsc::channel();
-    std::thread::spawn(move || { let _ = tx.send(work()); });
-    let mut callback = Some(finish);
-    glib::timeout_add_local(Duration::from_millis(60),move || {
-        let result = match rx.try_recv() {
-            Ok(r) => r,
-            Err(mpsc::TryRecvError::Empty) => return glib::ControlFlow::Continue,
-            Err(_) => Err("Background task stopped".into()),
+    let place=Arc::new(Mutex::new((None,None::<Waker>)));
+    let later=Later(place.clone());
+    std::thread::spawn(move || {
+        let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+            .unwrap_or_else(|_|Err("Background task stopped".into()));
+        let waker={
+            let mut now=place.lock().unwrap_or_else(|e|e.into_inner());
+            now.0=Some(result);
+            now.1.take()
         };
-        if let Some(cb) = callback.take() {cb(result);}
-        glib::ControlFlow::Break
+        if let Some(w)=waker {w.wake();}
     });
+    glib::spawn_future_local(async move {finish(later.await);});
 }
 
 struct Pane {
-    list: gtk::ListBox,
+    list: Rc<list::List>,
     path: gtk::Label,
     address: gtk::Entry,
     dir: RefCell<gio::File>,
-    entries: RefCell<Vec<Entry>>,
+    title: RefCell<String>,
     generation: Cell<u64>,
     ready: Cell<bool>,
 }
 
+// The order and the columns that the user chose last, for new tabs.
+const VIEW:[(&str,i32);2]=[("sftp_order",0),("sftp_columns",list::ALL)];
+fn saved(key:&str,default:i32)->i32 {
+    let value=Cell::new(default);
+    crate::zoom::with_owner(|ui|if let Ok(n)=ui.db.query_row("SELECT value FROM preferences WHERE key=?1",[key],|r|r.get(0)) {value.set(n);});
+    value.get()
+}
+fn keep(order:i32,columns:i32) {
+    crate::zoom::with_owner(|ui|for ((key,_),value) in VIEW.iter().zip([order,columns]) {
+        let _=ui.db.execute("INSERT OR REPLACE INTO preferences(key,value) VALUES(?1,?2)",rusqlite::params![key,value]);
+    });
+}
+
 impl Pane {
     fn new(dir:gio::File) -> Self {
-        let list = gtk::ListBox::new();
-        list.set_selection_mode(gtk::SelectionMode::Multiple);
-        list.set_activate_on_single_click(false);
+        let [order,columns]=VIEW.map(|(key,default)|saved(key,default));
+        let list = list::List::new(list::Order::from(order),columns & list::ALL,keep);
         let path = gtk::Label::new(Some("Connecting…"));
         path.set_xalign(0.0);
         path.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-        Self { list,path,address:gtk::Entry::new(),dir:RefCell::new(dir),entries:RefCell::default(),
+        Self { list,path,address:gtk::Entry::new(),dir:RefCell::new(dir),title:RefCell::default(),
             generation:Cell::new(0),ready:Cell::new(false) }
     }
+    fn typing(&self)->bool {self.address.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)}
     fn selection(&self) -> Vec<gio::File> {
-        self.list.selected_rows().iter().filter_map(|row|
-            self.entries.borrow().get(row.index() as usize).map(|e|e.file.clone())).collect()
+        let dir=self.dir.borrow();
+        self.list.selection().iter().map(|name|dir.child(name)).collect()
     }
+}
+
+// A folder that was read, or a place that this view does not show.
+enum Opened {Here(PathBuf,Vec<list::Entry>),Elsewhere(String)}
+
+fn read_local(dir:&Path,cancel:&gio::Cancellable)->Outcome<Opened> {
+    // Links are fine here. Show where they lead.
+    let real=std::fs::canonicalize(dir).map_err(|e|e.to_string())?;
+    Ok(Opened::Here(real.clone(),list::local(&real,cancel)?))
+}
+fn read_remote(m:&Mount,dir:&Path,cancel:&gio::Cancellable)->Outcome<Opened> {
+    use crate::sftp::Fault::{Refused,Stopped};
+    let (base,rest)=m.remote(dir).ok_or("Outside the current mount")?;
+    let direct=||->Result<Option<Opened>,crate::sftp::Fault> {
+        let Some(c)=m.channel() else {return Ok(None)};
+        let entries=|items:Vec<_>|items.into_iter().map(list::Entry::from).collect();
+        if let Some(items)=c.list(base,&rest,cancel)? {return Ok(Some(Opened::Here(dir.to_owned(),entries(items))));}
+        // A part of the path is a link. The server knows where it leads.
+        let real=c.real(&base.join(&rest),cancel)?;
+        let home=if m.home() {c.real(base,cancel)?} else {PathBuf::from("/")};
+        let Ok(part)=real.strip_prefix(&home) else {return Ok(Some(Opened::Elsewhere(real.to_string_lossy().into_owned())))};
+        if part.components().any(|c|!matches!(c,std::path::Component::Normal(_))) {return Ok(None);}
+        Ok(c.list(base,part,cancel)?.map(|items|Opened::Here(m.path.join(part),entries(items))))
+    };
+    match direct() {
+        Ok(Some(opened))=>return Ok(opened),
+        Err(e @ (Stopped|Refused(2|3)))=>return Err(e.to_string()),
+        _=>(),
+    }
+    // Without the direct channel, the same through the mounted folder.
+    m.ready()?;
+    let real=match manage::follow(&m.path,dir,!m.home())? {
+        manage::Place::Here(path)=>path,
+        manage::Place::Elsewhere(text)=>return Ok(Opened::Elsewhere(text)),
+    };
+    let entries=list::read(&real,cancel)?;
+    // Without the mounted server, this was only an empty folder of this computer.
+    if !m.live() {return Err(m.reason());}
+    Ok(Opened::Here(real,entries))
 }
 
 const ROOT_HINT:&str="Remote root · choose a writable folder before uploading";
@@ -208,12 +140,16 @@ struct Browser {
     connecting: Cell<bool>,
     from_root: Cell<bool>,
     wanted: RefCell<Option<String>>,
+    // The message for the first folder after a login.
+    greeting: RefCell<Option<String>>,
     active: Cell<usize>,
     status: gtk::Label,
     stop: gtk::Button,
     cancel: RefCell<Option<gio::Cancellable>>,
     life: gio::Cancellable,
     hidden: Cell<bool>,
+    // Incomplete files from uploads that lost their connection, below / or below home.
+    left: RefCell<Vec<(bool,PathBuf)>>,
 }
 
 thread_local! {
@@ -241,7 +177,10 @@ pub fn stop_transfers() {
 impl Drop for Browser {
     fn drop(&mut self) {
         self.life.cancel();
+        // A copy still removes its incomplete file. Anything else, such as a login that
+        // waits for a password, ends now.
         if let Some(c) = self.cancel.borrow().as_ref() {c.cancel();}
+        else if let Some(m) = self.mount.borrow().as_ref() {m.close();}
     }
 }
 
@@ -249,8 +188,9 @@ impl Browser {
     // The tab can move between windows.
     fn window(&self)->Option<gtk::ApplicationWindow> {crate::detach::window_of(&self.status)}
     fn moving(&self)->bool {self.cancel.borrow().is_some()}
+    // The line has room for the first line of a text.
     fn message(&self,text:&str) {
-        self.status.set_text(text);
+        self.status.set_text(text.lines().next().unwrap_or_default());
         self.status.set_tooltip_text(Some(text));
     }
     fn reconnect(self:&Rc<Self>) {
@@ -278,31 +218,35 @@ impl Browser {
         let p = &self.panes[1];
         p.generation.set(p.generation.get()+1);
         p.ready.set(false);
-        p.list.set_sensitive(false);
+        p.list.view.set_sensitive(false);
         p.path.set_text("Connecting via OpenSSH…");
         self.message("Starting SSHFS · check for a login prompt");
-        self.mount.take();
+        if let Some(old) = self.mount.take() {old.close();}
         let remote = self.remote.clone();
         let cancel = self.life.clone();
         let weak = Rc::downgrade(self);
         worker(move || Mount::connect(&remote,root,&cancel),move |result| {
             let Some(b)=weak.upgrade() else {return};
             b.connecting.set(false);
+            b.panes[1].list.view.set_sensitive(true);
             match result {
                 Ok(m) => {
-                    let root = gio::File::for_path(&m.path);
                     let typed = b.wanted.take();
                     let next = typed.as_deref().map(|text|manage::navigate(&m.path,&m.path,text,!b.from_root.get()));
-                    b.mount.replace(Some(Arc::new(m)));
-                    b.panes[1].dir.replace(root.clone());
-                    match next {
-                        Some(Ok(path)) => {b.message("SFTP connected");b.load(1,gio::File::for_path(path));}
-                        Some(Err(e)) => {b.message(&e);b.load(1,root);}
-                        None => {
-                            b.message(if b.from_root.get() {ROOT_HINT} else {"SFTP connected · remote home"});
-                            b.load(1,root);
-                        }
-                    }
+                    let m=Arc::new(m);
+                    b.tidy(m.clone());
+                    b.mount.replace(Some(m.clone()));
+                    // Another folder can have entries with the same names. Nothing stays selected.
+                    b.panes[1].list.clear();
+                    b.panes[1].dir.replace(gio::File::for_path(&m.path));
+                    let (path,text) = match next {
+                        Some(Ok(path)) => (path,"SFTP connected".to_owned()),
+                        Some(Err(e)) => (m.path.clone(),e),
+                        None => (m.path.clone(),(if b.from_root.get() {ROOT_HINT} else {"SFTP connected · remote home"}).to_owned()),
+                    };
+                    // SSH may still ask for a password. The first folder shows that all is well.
+                    b.greeting.replace(Some(text));
+                    b.load(1,gio::File::for_path(path));
                 }
                 Err(e) => {
                     b.wanted.take();
@@ -313,6 +257,18 @@ impl Browser {
             }
         });
     }
+    // Connected again. Remove what the lost connection left on the server.
+    fn tidy(&self,m:Arc<Mount>) {
+        let all=self.left.take();
+        let (mine,other):(Vec<_>,Vec<_>)=all.into_iter().partition(|(home,_)|*home==m.home());
+        self.left.replace(other);
+        if mine.is_empty() {return;}
+        std::thread::spawn(move ||for (_,path) in mine {
+            let path=m.path.join(path);
+            let ours=path.file_name().is_some_and(|n|n.to_string_lossy().starts_with(".termforge-"));
+            if ours && path.parent().is_some_and(|dir|manage::check_dir(&m.path,dir).is_ok()) {let _=std::fs::remove_file(path);}
+        });
+    }
     fn refresh(self:&Rc<Self>, i:usize) {
         if i==1 && !self.mount.borrow().as_ref().is_some_and(|m|m.live()) {
             self.reconnect(); return;
@@ -320,7 +276,13 @@ impl Browser {
         let dir = self.panes[i].dir.borrow().clone();
         self.load(i,dir);
     }
-    fn load(self:&Rc<Self>, i:usize, dir:gio::File) {
+    fn load(self:&Rc<Self>, i:usize, dir:gio::File) {self.show(i,dir,None);}
+    // The parent folder, with the last one selected.
+    fn up(self:&Rc<Self>, i:usize) {
+        let dir=self.panes[i].dir.borrow().clone();
+        if let Some(parent)=dir.parent() {self.show(i,parent,dir.basename().map(PathBuf::into_os_string));}
+    }
+    fn show(self:&Rc<Self>, i:usize, dir:gio::File, at:Option<OsString>) {
         let guard = if i==1 {
             let Some(m) = self.mount.borrow().clone() else {return};
             let root = gio::File::for_path(&m.path);
@@ -332,63 +294,68 @@ impl Browser {
         let serial = pane.generation.get()+1;
         pane.generation.set(serial);
         pane.ready.set(false);
-        pane.path.set_text("Loading…");
-        pane.list.set_sensitive(false);
+        // The old folder stays on screen. Say something only if it takes a moment.
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(Duration::from_millis(250),move ||if let Some(b)=weak.upgrade() {
+            let p=&b.panes[i];
+            let login=i==1 && b.greeting.borrow().is_some();
+            if p.generation.get()==serial && !p.ready.get() && !login {p.path.set_text("Loading…");}
+        });
         let weak = Rc::downgrade(self);
         let cancel = self.life.clone();
         let target = dir.clone();
         worker(move || {
-            if let Some(m)=guard.as_ref() {
-                manage::check_dir(&m.path,&target.path().ok_or("Missing folder")?)?;
-            }
-            read_dir(&target,&cancel)
+            let path=target.path().ok_or("Missing folder")?;
+            match guard {Some(m)=>read_remote(&m,&path,&cancel),None=>read_local(&path,&cancel)}
         },move |result| {
             let Some(b) = weak.upgrade() else {return};
             let p = &b.panes[i];
             if serial != p.generation.get() {return;}
-            let mut entries = match result {
-                Ok(v) => v,
-                Err(e) => {
-                    p.path.set_text("Cannot open · Refresh to go back");
-                    b.message(&e); return;
+            let old=p.dir.borrow().clone();
+            let (dir,mut entries) = match result {
+                Ok(Opened::Here(path,entries)) => (gio::File::for_path(path),entries),
+                other => {
+                    let first=i==1 && b.greeting.take().is_some();
+                    let online=i==0 || b.mount.borrow().as_ref().is_some_and(|m|m.live());
+                    // Stay in the old folder, unless that is the one that failed.
+                    let failed=old.equal(&dir);
+                    p.path.set_text(&if first && !online {"Login failed · Refresh to retry".into()}
+                        else if failed {"Cannot open · Refresh to try again".into()} else {p.title.borrow().clone()});
+                    p.ready.set(!failed && !first);
+                    match other {
+                        Ok(Opened::Elsewhere(text)) => b.visit(&text),
+                        Err(e) if first && !online => b.message(&format!("Login failed · {e}")),
+                        Err(e) => {
+                            b.message(&e);
+                            // The typed folder does not open. Show the top of the new connection.
+                            if first && !failed {b.refresh(1);}
+                        }
+                        _ => (),
+                    }
+                    return;
                 }
             };
-            if !b.hidden.get() { entries.retain(|e| !e.name.starts_with('.')); }
+            if !b.hidden.get() { entries.retain(|e| !e.name.as_encoded_bytes().starts_with(b".")); }
             let display = if i==1 {
                 let Some(m)=b.mount.borrow().clone() else {return};
                 let path=dir.path().unwrap_or_default();
                 let rel=path.strip_prefix(&m.path).unwrap_or(Path::new(""));
                 format!("{}:{}{}",b.remote.target,if b.from_root.get() {"/"} else {"~/"},rel.display())
             } else {dir.parse_name().to_string()};
-            if i==1 && b.status.text()==ROOT_HINT && b.mount.borrow().as_ref().is_some_and(|m|dir.path().as_ref()!=Some(&m.path)) {
+            if let Some(text)=if i==1 {b.greeting.take()} else {None} {b.message(&text);}
+            else if i==1 && b.status.text()==ROOT_HINT && b.mount.borrow().as_ref().is_some_and(|m|dir.path().as_ref()!=Some(&m.path)) {
                 b.message("SFTP connected");
             }
             let address = if i==1 {&display[b.remote.target.len()+1..]} else {display.as_str()};
-            p.address.set_text(address);
+            // Leave a path alone that the user is changing now.
+            if !dir.equal(&old) || !p.typing() {p.address.set_text(address);}
             p.address.set_tooltip_text(Some("Edit the path and press Enter to open it"));
             p.path.set_text(display.as_str());
             p.path.set_tooltip_text(Some(display.as_str()));
+            p.title.replace(display);
+            let fresh=!dir.equal(&old);
             p.dir.replace(dir);
-            while let Some(row) = p.list.row_at_index(0) {p.list.remove(&row);}
-            for e in &entries {
-                let row = padded(Horizontal,6,4);
-                row.append(&icons::file(&e.name,e.folder,e.link));
-                let label = gtk::Label::new(Some(&e.name));
-                label.set_single_line_mode(true);
-                label.set_xalign(0.0);
-                label.set_hexpand(true);
-                label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
-                label.set_tooltip_text(Some(&e.name));
-                row.append(&label);
-                if !e.folder {
-                    let size = gtk::Label::new(Some(&glib::format_size(e.size.max(0) as u64)));
-                    size.add_css_class("dim-label");
-                    row.append(&size);
-                }
-                p.list.append(&row);
-            }
-            p.entries.replace(entries);
-            p.list.set_sensitive(true);
+            p.list.show(entries,fresh,at.as_deref());
             p.ready.set(true);
         });
     }
@@ -397,13 +364,13 @@ impl Browser {
         if !p.ready.get() {return;}
         let files = p.selection();
         if files.is_empty() {self.message("Select files or folders first");return;}
-        p.list.clipboard().set(&gdk::FileList::from_array(&files));
+        p.list.view.clipboard().set(&gdk::FileList::from_array(&files));
         self.message(&format!("Copied {} item(s) · choose Paste in the destination pane",files.len()));
     }
     fn paste(self:&Rc<Self>, i:usize) {
         let weak = Rc::downgrade(self);
         let serial = self.panes[i].generation.get();
-        self.panes[i].list.clipboard().read_value_async(gdk::FileList::static_type(),
+        self.panes[i].list.view.clipboard().read_value_async(gdk::FileList::static_type(),
             glib::Priority::DEFAULT,Some(&self.life),move |value| {
                 let Some(b) = weak.upgrade() else {return};
                 if serial != b.panes[i].generation.get() {return;}
@@ -425,20 +392,27 @@ impl Browser {
         self.cancel.replace(Some(cancel.clone()));
         self.stop.set_sensitive(true);
         self.message("Starting transfer…");
-        let (tx,rx) = mpsc::channel::<String>();
+        let progress=Arc::new(copy::Progress::default());
         let (questions,pending) = mpsc::channel::<Question>();
 
-        let current = cancel.clone();
+        let (current,state) = (cancel.clone(),progress.clone());
+        let top=dest.path().unwrap_or_default();
+        // The folder of the file in question, which can be below the chosen one.
+        let place=move |file:&Path|match file.parent().and_then(|p|p.strip_prefix(&top).ok()) {
+            Some(rest) if !rest.as_os_str().is_empty()=>format!("{}/{}",target.trim_end_matches('/'),rest.display()),
+            _=>target.clone(),
+        };
         let weak = Rc::downgrade(self);
         glib::timeout_add_local(Duration::from_millis(100),move || {
             let Some(b) = weak.upgrade() else {return glib::ControlFlow::Break};
             if b.cancel.borrow().as_ref()!=Some(&current) {return glib::ControlFlow::Break;}
             if let Ok(q) = pending.try_recv() {
                 if let Some(win) = b.window() {
-                    conflict::prompt(&win,q,&target);
+                    let place=place(&q.path);
+                    conflict::prompt(&win,q,&place);
                 }
             }
-            if let Some(s) = rx.try_iter().last() {b.message(&s);}
+            if let Some(text) = state.text() {b.message(&text);}
             glib::ControlFlow::Continue
         });
         let weak = Rc::downgrade(self);
@@ -447,22 +421,20 @@ impl Browser {
             let mut choose = |path,incoming,existing| {
                 batch.decide(|| conflict::ask(&questions,path,incoming,existing,&cancel))
             };
-            let mut stats=CopyReport::default();
+            let mut stats=copy::Report::default();
             let result=(||->Outcome<()> {
-            for file in files {
                 if !m.live() {return Err("Lost SSHFS mount".into());}
-                if i==1 {
-                    manage::check_dir(&m.path,&dest.path().ok_or("Missing folder")?)?;
-                } else {
-                    let parent=file.parent().and_then(|p|p.path()).ok_or("Missing source folder")?;
-                    manage::check_dir(&m.path,&parent)?;
-                }
-                if let Err(e)=copy_entry(&file,&dest,&cancel,0,&tx,&mut choose,&mut stats,Some(&m)){
-                    stats.recover(&file,e,&cancel,Some(&m))?;
-                }
-            }
-            if !m.live(){return Err("Lost SSHFS mount".into());}
-            Ok(())
+                let to=dest.path().ok_or("Missing folder")?;
+                let files:Vec<_>=files.iter().map(|f|f.path().ok_or("Missing source folder")).collect::<Result<_,_>>()?;
+                // No part of the path on the server may be a link.
+                let mut parents=std::collections::BTreeSet::new();
+                if i==1 {parents.insert(to.as_path());} else {parents.extend(files.iter().filter_map(|f|f.parent()));}
+                for dir in parents {manage::check_dir(&m.path,dir)?;}
+                let (report,stop)=copy::run(files,&to,Some(&m),&cancel,&progress,&mut choose);
+                stats=report;
+                if let Some(reason)=stop {return Err(reason);}
+                if !m.live(){return Err("Lost SSHFS mount".into());}
+                Ok(())
             })();
             Ok((stats,batch.skipped,batch.renamed,result.err()))
         },move |result| {
@@ -471,6 +443,8 @@ impl Browser {
                 b.stop.set_sensitive(false);
                 let failed=match result {
                     Ok((stats,skipped,renamed,stop))=>{
+                        let home=!b.from_root.get();
+                        b.left.borrow_mut().extend(stats.left.iter().map(|p|(home,p.clone())));
                         let prefix=match &stop {
                             Some(reason)=>format!("Stopped · {reason} · earlier copies kept"),
                             None if stats.errors>0 && at_root=>"Check write permissions in / or try Home".into(),
@@ -515,26 +489,24 @@ fn pane_view(b:&Rc<Browser>, i:usize) -> gtk::Box {
         button(&bar,"Home",b,|b| b.location(false,false));
         button(&bar,"Root /",b,|b| b.location(true,false));
     }
-    button(&bar,"Up",b,move |b| {
-        let parent = b.panes[i].dir.borrow().parent();
-        if let Some(dir) = parent {b.load(i,dir);}
-    });
+    button(&bar,"Up",b,move |b| b.up(i));
     button(&bar,"Refresh",b,move |b| b.refresh(i));
     button(&bar,"Copy",b,move |b| b.copy(i));
     button(&bar,"Paste",b,move |b| b.paste(i));
     outer.append(&bar);
-    let scroll = gtk::ScrolledWindow::builder().child(&p.list).vexpand(true)
-        .hscrollbar_policy(gtk::PolicyType::Never).has_frame(true).build();
-    manage::setup(b,i,&outer,&scroll);
-    outer.append(&scroll);
+    manage::setup(b,i,&outer);
+    outer.append(&p.list.scroll);
     let weak = Rc::downgrade(b);
-    p.list.connect_row_activated(move |_,row| {
+    p.list.view.connect_activate(move |_,position| {
         let Some(b)=weak.upgrade() else {return};
-        let entries = b.panes[i].entries.borrow();
-        if let Some(e) = entries.get(row.index() as usize) {
-            if e.folder && !e.link {b.load(i,e.file.clone());}
-            else {b.message("Use Copy and Paste or the transfer buttons");}
-        }
+        let p=&b.panes[i];
+        let Some(e)=p.list.get(position) else {return};
+        // Without the direct channel nobody knows yet where a link leads.
+        if e.folder || e.leads || (e.link && e.target.is_empty()) {
+            let dir=p.dir.borrow().child(&e.name);
+            b.load(i,dir);
+        } else if e.link {b.message(&format!("Link to {} · copying skips links",e.target));}
+        else {b.message("Use Copy and Paste or the transfer buttons");}
     });
     let focus = gtk::EventControllerFocus::new();
     let weak = Rc::downgrade(b);
@@ -554,13 +526,14 @@ fn pane_view(b:&Rc<Browser>, i:usize) -> gtk::Box {
 
 // An SSH process running inside the remote shell can be connected to
 // a different machine. Always identify the launch target before mounting.
-pub fn confirm_host(parent:&gtk::ApplicationWindow,tabs:&gtk::Notebook,remote:&Remote) {
+pub fn confirm_host(parent:&gtk::ApplicationWindow,tabs:&gtk::Notebook,remote:&Remote,name:&str) {
     let win=gtk::Window::builder().title("Open SFTP").transient_for(parent)
         .modal(true).destroy_with_parent(true).default_width(470).build();
     crate::icons::window(&win);
     let body=padded(Vertical,10,16);
     win.set_child(Some(&body));
-    let host=gtk::Label::new(Some(&remote.title()));
+    let title=remote.title();
+    let host=gtk::Label::new(Some(&if name==title {title} else {format!("{name}\n{title}")}));
     host.add_css_class("heading");
     host.set_xalign(0.);
     host.set_wrap(true);
@@ -595,16 +568,28 @@ pub fn confirm_host(parent:&gtk::ApplicationWindow,tabs:&gtk::Notebook,remote:&R
             let _=gtk::prelude::WidgetExt::activate_action(&parent,"win.sftp-other",None);
         }
     });
-    let (weak,tabs,remote)=(win.downgrade(),tabs.downgrade(),remote.clone());
+    let (weak,tabs,remote,name)=(win.downgrade(),tabs.downgrade(),remote.clone(),name.to_owned());
     connect.connect_clicked(move |_|{
         if let (Some(w),Some(tabs))=(weak.upgrade(),tabs.upgrade()) {
             w.close();
-            open(&tabs,&remote.title(),&remote);
+            open(&tabs,&name,&remote);
         }
     });
     win.set_default_widget(Some(&connect));
     win.present();
     connect.grab_focus();
+}
+
+// The tab on screen has no server. Then the connection selected in the list is
+// probably meant. The question says which one it is.
+pub fn ask_selected(parent:&gtk::ApplicationWindow,tabs:&gtk::Notebook)->bool {
+    if crate::detach::detached(tabs) {return false;}
+    let found=RefCell::new(None);
+    crate::zoom::with_owner(|ui|{found.replace(ui.selected());});
+    let Some(item)=found.take() else {return false};
+    let Some(remote)=item.remote.filter(|r|!r.custom() && r.rdp.is_none()) else {return false};
+    confirm_host(parent,tabs,&remote,&item.name);
+    true
 }
 
 pub fn open(tabs:&gtk::Notebook, name:&str, remote:&Remote) {
@@ -614,11 +599,11 @@ pub fn open(tabs:&gtk::Notebook, name:&str, remote:&Remote) {
         busy:Cell::new(false), paused:Cell::new(false), jobs:RefCell::default(),
         running:RefCell::default(), queue_view:gtk::Expander::new(None),
         queue_label:gtk::Label::new(None),
-        remote:remote.clone(), mount:RefCell::new(None), connecting:Cell::new(false), from_root:Cell::new(false),wanted:RefCell::default(),
+        remote:remote.clone(), mount:RefCell::new(None), connecting:Cell::new(false), from_root:Cell::new(false),wanted:RefCell::default(),greeting:RefCell::default(),
         panes:[Pane::new(local),Pane::new(server.clone())],
         active:Cell::new(0),status:gtk::Label::new(Some("Connecting to SFTP…")),
         stop:icons::button("Cancel transfer"),cancel:RefCell::new(None),
-        life:gio::Cancellable::new(),hidden:Cell::new(false),
+        life:gio::Cancellable::new(),hidden:Cell::new(false),left:RefCell::default(),
     });
     let page = padded(Vertical,4,6);
     let bar = gtk::Box::new(Horizontal,6);
@@ -647,6 +632,14 @@ pub fn open(tabs:&gtk::Notebook, name:&str, remote:&Remote) {
     split.set_start_child(Some(&pane_view(&b,0)));
     split.set_end_child(Some(&pane_view(&b,1)));
     split.set_vexpand(true);
+    // Both sides have the same columns, so give them the same width at the start. The
+    // buttons on the right need more room in a small window.
+    split.add_tick_callback(|split,_| {
+        if split.width()<=0 {return glib::ControlFlow::Continue;}
+        let least=split.end_child().map_or(0,|c|c.measure(Horizontal,-1).0);
+        split.set_position((split.width()/2).min(split.width()-least-12));
+        glib::ControlFlow::Break
+    });
     page.append(&split);
     queue::view(&b);
     page.append(&b.queue_view);
@@ -670,7 +663,7 @@ pub fn open(tabs:&gtk::Notebook, name:&str, remote:&Remote) {
     repeat.connect_activate(move |_,_|{
         let Some(page)=here.upgrade() else {return};
         if let (Some(win),Some(tabs))=(crate::detach::window_of(&page),crate::detach::home(&page)) {
-            confirm_host(&win,&tabs,&host);
+            confirm_host(&win,&tabs,&host,&host.title());
         }
     });
     actions.add_action(&repeat);
@@ -684,7 +677,7 @@ pub fn open(tabs:&gtk::Notebook, name:&str, remote:&Remote) {
     keys.connect_key_pressed(move |_,key,_,state| {
         if state.contains(gdk::ModifierType::CONTROL_MASK) {
             if let Some(b) = weak.upgrade() {
-                if b.panes.iter().any(|p|p.address.has_focus() || p.address.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)) {
+                if b.panes.iter().any(Pane::typing) {
                     return glib::Propagation::Proceed;
                 }
                 if key==gdk::Key::c {b.copy(b.active.get());return glib::Propagation::Stop;}
@@ -707,65 +700,18 @@ mod tests {
         for name in [".","..","/etc","sub/file","foo/",""] {assert!(!safe_name(Path::new(name)));}
     }
     #[test]
-    fn merge_skips_links_and_preserves_existing_files(){
-        let root=tempfile::tempdir().unwrap();
-        let a=root.path().join("source");
-        let b=root.path().join("dest");
-        let out=b.join("source");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::create_dir_all(&out).unwrap();
-        std::fs::write(out.join("keep"),"existing").unwrap();
-        std::os::unix::fs::symlink("missing",a.join("a-link")).unwrap();
-        std::fs::write(a.join("z-file"),"new").unwrap();
-        std::fs::create_dir(a.join("blocked")).unwrap();
-        std::os::unix::fs::symlink(root.path(),out.join("blocked")).unwrap();
-        std::fs::write(a.join("blocked/escape"),"no").unwrap();
-        let mut stats=CopyReport::default();
-        let (tx,_)=mpsc::channel();
-        copy_entry(&gio::File::for_path(a),&gio::File::for_path(b),&gio::Cancellable::new(),0,
-            &tx,&mut |_,_,_|Choice::Stop,&mut stats,None).unwrap();
-        assert_eq!((stats.copied,stats.merged,stats.links,stats.errors),(1,1,1,1));
-        assert_eq!(std::fs::read_to_string(out.join("keep")).unwrap(),"existing");
-        assert_eq!(std::fs::read_to_string(out.join("z-file")).unwrap(),"new");
-        assert!(!root.path().join("escape").exists());
-    }
-    #[test]
-    fn copy_tree_and_resolve_conflicts() {
-        let root = std::env::temp_dir().join(format!("termforge-test-{}",std::process::id()));
-        std::fs::create_dir(&root).unwrap();
-        let a = root.join("source");
-        let b = root.join("dest");
-        std::fs::create_dir(&a).unwrap();
-        std::fs::create_dir(&b).unwrap();
-        std::fs::write(a.join("test file"),b"first").unwrap();
-        let c = gio::Cancellable::new();
-        let (tx,_rx) = mpsc::channel();
-        transfer(&gio::File::for_path(&a),&gio::File::for_path(&b),&c,0,&tx,&mut |_,_,_| Choice::Stop).unwrap();
-        std::fs::write(a.join("test file"),b"second").unwrap();
-        assert!(transfer(&gio::File::for_path(a.join("test file")),
-            &gio::File::for_path(b.join("source")),&c,0,&tx,&mut |_,_,_| Choice::Stop).is_err());
-        assert_eq!(std::fs::read(b.join("source/test file")).unwrap(),b"first");
-        let src = gio::File::for_path(a.join("test file"));
-        let dest = gio::File::for_path(b.join("source"));
-        let file = b.join("source/test file");
-        transfer(&src,&dest,&c,0,&tx,&mut |_,_,_| Choice::Skip).unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(),b"first");
-        transfer(&src,&dest,&c,0,&tx,&mut |_,_,_| Choice::Replace).unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(),b"second");
-        let changed = transfer(&src,&dest,&c,0,&tx,&mut |path,_,_| {
-            std::fs::write(path,b"changed outside").unwrap();
-            Choice::Replace
-        });
-        assert!(changed.is_err());
-        assert_eq!(std::fs::read(&file).unwrap(),b"changed outside");
-        assert_eq!(std::fs::read_dir(b.join("source")).unwrap().count(),1);
-        for _ in 0..2 {
-            transfer(&src,&dest,&c,0,&tx,&mut |_,_,_| Choice::KeepBoth).unwrap();
-        }
-        assert_eq!(std::fs::read(&file).unwrap(),b"changed outside");
-        for index in 1..=2 {
-            assert_eq!(std::fs::read(b.join(format!("source/test file ({index})"))).unwrap(),b"second");
-        }
-        std::fs::remove_dir_all(root).unwrap();
+    fn results_of_threads() {
+        let context=glib::MainContext::default();
+        let got=Rc::new(RefCell::new(Vec::new()));
+        context.with_thread_default(||{
+            for n in 0..3 {
+                let got=got.clone();
+                worker(move ||match n {0=>Ok(7),1=>Err("no".into()),_=>panic!("test")},move |r:Outcome<i32>|got.borrow_mut().push(r));
+            }
+            while got.borrow().len()<3 {context.iteration(true);}
+        }).unwrap();
+        let mut all=got.borrow().clone();
+        all.sort();
+        assert_eq!(all,[Ok(7),Err("Background task stopped".into()),Err("no".into())]);
     }
 }

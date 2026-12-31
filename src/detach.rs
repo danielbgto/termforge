@@ -437,8 +437,9 @@ fn accepts(book:&gtk::Notebook,window:&gtk::ApplicationWindow,x:f64,y:f64)->Opti
 
 pub fn install(book:&gtk::Notebook,window:&gtk::ApplicationWindow) {
     BOOKS.with(|b|b.borrow_mut().push(book.downgrade()));
-    book.connect_page_added(|_,_,_|count());
-    book.connect_page_removed(|_,_,_|count());
+    book.connect_page_added(|_,_,_|{count();crate::available::soon();});
+    book.connect_page_removed(|_,_,_|{count();crate::available::soon();});
+    book.connect_switch_page(|_,_,_|crate::available::soon());
     watch(book);
     menu(book);
     let drop=gtk::DropTarget::new(glib::BoxedAnyObject::static_type(),gdk::DragAction::MOVE);

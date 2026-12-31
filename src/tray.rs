@@ -7,7 +7,11 @@ pub enum Event {Toggle, Show, Local, Quick, Preferences, Quit, Offline, Online}
 
 pub struct Icon(Sender<Event>,bool);
 impl Icon {
-    fn send(&self,event:Event) {let _=self.0.send(event);}
+    // From the thread of the tray. The window looks at the event in the main loop.
+    fn send(&self,event:Event) {
+        let _=self.0.send(event);
+        gtk::glib::idle_add_once(crate::prefs::tray_event);
+    }
 }
 
 impl ksni::Tray for Icon {

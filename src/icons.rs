@@ -33,6 +33,13 @@ fn names(symbol:&str)->Vec<&str> {
         "network-connect-symbolic"=>&["network-wired-symbolic","network-transmit-receive-symbolic"],
         "view-list-bullet-symbolic"=>&["open-menu-symbolic","application-menu-symbolic"],
         "dialog-warning-symbolic"=>&["state-warning-symbolic","dialog-warning"],
+        // Breeze has the types of files only in full colour, and hard to see when dark.
+        "text-x-generic-symbolic"=>&["view-pages-single-symbolic"],
+        "image-x-generic-symbolic"=>&["photo-symbolic"],
+        "video-x-generic-symbolic"=>&["video-symbolic"],
+        "audio-x-generic-symbolic"=>&["media-album-track-symbolic"],
+        "package-x-generic-symbolic"=>&["package-symbolic"],
+        "x-office-spreadsheet-symbolic"=>&["table-symbolic"],
         // Breeze draws a cross for "remove" at small sizes.
         "list-add-all-symbolic"=>return vec!["expand-all-symbolic","list-add-symbolic"],
         "list-remove-symbolic"=>return vec!["collapse-all-symbolic",symbol],
@@ -40,9 +47,8 @@ fn names(symbol:&str)->Vec<&str> {
     };
     std::iter::once(symbol).chain(other.iter().copied()).collect()
 }
-pub fn image(symbol:&str)->gtk::Image {
-    gtk::Image::from_gicon(&gtk::gio::ThemedIcon::from_names(&names(symbol)))
-}
+pub fn themed(symbol:&str)->gtk::gio::ThemedIcon {gtk::gio::ThemedIcon::from_names(&names(symbol))}
+pub fn image(symbol:&str)->gtk::Image {gtk::Image::from_gicon(&themed(symbol))}
 
 fn tree(symbol:&str,colour:bool,local:bool)->gtk::Image {
     if !colour {return image(symbol);}

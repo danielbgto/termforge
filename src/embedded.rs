@@ -1,9 +1,12 @@
 // The same executable runs a separate FreeRDP client per pane. Only GTK
 // touches widgets. Input and frame reads have independent socket threads.
-use gtk::{cairo,gdk,gio,glib,prelude::*};
-use crate::picture::{self,Picture};
-use std::{cell::{Cell,RefCell},io::{self,Read,Write},os::unix::{ffi::OsStrExt,fs::PermissionsExt,net::{UnixListener,UnixStream}},rc::Rc,time::{Duration,Instant}};
-use std::sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,Ordering}};
+// Nothing here looks at the clock while the desktop is quiet: the helper answers
+// when something changed, and its answer wakes the main loop.
+use gtk::{gdk,gio,glib,prelude::*};
+use crate::{canvas::{self,Canvas,TILE},picture::{self,Picture}};
+use std::{cell::{Cell,RefCell},collections::BTreeSet,io::{self,BufReader,Read,Write},
+    os::{fd::AsRawFd,unix::{ffi::OsStrExt,fs::PermissionsExt,net::{UnixListener,UnixStream}}},rc::{Rc,Weak},time::{Duration,Instant}};
+use std::sync::{Arc,Condvar,Mutex,mpsc};
 
 pub fn worker_entry(){
     let mut args=std::env::args_os().skip(1);
@@ -24,16 +27,53 @@ pub fn worker_entry(){
 }
 
 const LIMIT:usize=1024*1024;
-struct Frame {w:i32,h:i32,pixels:Vec<u8>}
+// Text copied just before a tab change can still arrive for this time.
+const LATE:Duration=Duration::from_secs(3);
+// A new size counts when it has not changed for this time.
+const SETTLE:Duration=Duration::from_millis(250);
+// Some systems ask the user first before a window gets all keys, or refuse.
+const REFUSED:Duration=Duration::from_secs(2);
 #[derive(Default)]
-struct Update {frame:Option<Frame>,text:Option<String>,picture:Option<Picture>,cursor:Option<Shape>,status:u8}
+struct Update {size:(i32,i32),tiles:Vec<(usize,gdk::Texture)>,text:Option<String>,picture:Option<Picture>,cursor:Option<Shape>,status:u8}
+// The whole picture. It stays in the thread that receives the changes.
+#[derive(Default)]
+struct Screen {w:i32,h:i32,pixels:Vec<u8>}
+impl Screen {
+    // One changed part: its place, its size and its rows.
+    fn part(&mut self,reader:&mut impl Read,new:&mut BTreeSet<(usize,i32,i32)>)->io::Result<()> {
+        let mut place=[0;8];
+        reader.read_exact(&mut place)?;
+        let at=|i:usize|i32::from(u16::from_be_bytes([place[i],place[i+1]]));
+        let (x,y,w,h)=(at(0),at(2),at(4),at(6));
+        if w<1 || h<1 || x+w>self.w || y+h>self.h {return Err(io::ErrorKind::InvalidData.into())}
+        for row in y..y+h {
+            let start=((row*self.w+x)*4) as usize;
+            let line=&mut self.pixels[start..start+(w*4) as usize];
+            reader.read_exact(line)?;
+            // The fourth byte has no meaning there. GTK takes it as transparency.
+            for pixel in line.chunks_exact_mut(4) {pixel[3]=255;}
+        }
+        new.extend(canvas::touched(self.w,x,y,w,h));
+        Ok(())
+    }
+    fn tile(&self,column:i32,row:i32)->gdk::Texture {
+        let (x,y)=(column*TILE,row*TILE);
+        let (w,h)=((self.w-x).min(TILE),(self.h-y).min(TILE));
+        let mut data=Vec::with_capacity((w*h*4) as usize);
+        for line in y..y+h {
+            let start=((line*self.w+x)*4) as usize;
+            data.extend_from_slice(&self.pixels[start..start+(w*4) as usize]);
+        }
+        gdk::MemoryTexture::new(w,h,gdk::MemoryFormat::B8g8r8a8Premultiplied,&glib::Bytes::from_owned(data),(w*4) as usize).upcast()
+    }
+}
 // Pointer of the remote desktop. Without pixels it is the normal or no pointer.
 struct Shape {w:i32,h:i32,x:i32,y:i32,bgra:Vec<u8>}
 // What both sides had at the last exchange. Pictures are known by their hash.
 #[derive(Clone,PartialEq)]
 enum Shared {Text(String),Picture(u64)}
 
-fn receive(reader:&mut impl Read)->io::Result<Update>{
+fn receive(reader:&mut impl Read,screen:&mut Screen)->io::Result<Update>{
     let mut header=[0;9];
     reader.read_exact(&mut header)?;
     let flags=header[0];
@@ -45,11 +85,19 @@ fn receive(reader:&mut impl Read)->io::Result<Update>{
         (flags&2!=0)!=(n>0) || (flags&16!=0 && n==0) || flags>63 {
         return Err(io::ErrorKind::InvalidData.into())
     }
-    let mut result=Update{status:flags&14,..Default::default()};
+    let mut result=Update{status:flags&14,size:(w,h),..Default::default()};
     if flags&1!=0 {
-        let mut pixels=vec![0;(w*h*4) as usize];
-        reader.read_exact(&mut pixels)?;
-        result.frame=Some(Frame{w,h,pixels});
+        let mut new=BTreeSet::new();
+        if (screen.w,screen.h)!=(w,h) {
+            *screen=Screen{w,h,pixels:[0,0,0,255].repeat((w*h) as usize)};
+            new.extend(canvas::touched(w,0,0,w,h));
+        }
+        let mut count=[0;2];
+        reader.read_exact(&mut count)?;
+        let count=u16::from_be_bytes(count);
+        if count==0 || count>256 {return Err(io::ErrorKind::InvalidData.into())}
+        for _ in 0..count {screen.part(reader,&mut new)?;}
+        result.tiles=new.into_iter().map(|(i,column,row)|(i,screen.tile(column,row))).collect();
     }
     if n>0 {
         let mut bytes=vec![0;n];
@@ -86,55 +134,63 @@ fn send_text(s:&str)->Option<Vec<u8>>{
     Some(msg)
 }
 
+// What the frame thread and the window tell each other.
+#[derive(Default)]
+struct State {update:Option<Update>,visible:bool,done:bool}
+#[derive(Default)]
+struct Link {state:Mutex<State>,change:Condvar}
+impl Link {
+    fn tell(&self,change:impl FnOnce(&mut State)) {
+        if let Ok(mut state)=self.state.lock() {change(&mut state);}
+        self.change.notify_all();
+    }
+    // Until the window can use the next picture. False at the end.
+    fn wait(&self)->bool {
+        let Ok(state)=self.state.lock() else {return false};
+        self.change.wait_while(state,|s|!s.done && (!s.visible || s.update.is_some())).is_ok_and(|s|!s.done)
+    }
+}
 struct Stream {
     socket:UnixStream,
     output:mpsc::Sender<Vec<u8>>,
-    latest:Arc<Mutex<Update>>,
-    visible:Arc<AtomicBool>,
-    done:Arc<AtomicBool>,
+    link:Arc<Link>,
 }
 impl Stream {
-    fn new(socket:UnixStream)->io::Result<Self>{
-        let mut reader=socket.try_clone()?;
+    // `wake` runs in the frame thread when there is something to see.
+    fn new(socket:UnixStream,wake:impl Fn()+Send+'static)->io::Result<Self>{
+        let mut reader=BufReader::with_capacity(256*1024,socket.try_clone()?);
         let mut writer=socket.try_clone()?;
         let (output,rx)=mpsc::channel::<Vec<u8>>();
-        let link=Self{socket,output,latest:Arc::default(),visible:Arc::new(AtomicBool::new(false)),done:Arc::new(AtomicBool::new(false))};
-        let done=link.done.clone();
+        let me=Self{socket,output,link:Arc::default()};
+        let link=me.link.clone();
         std::thread::Builder::new().name("rdp-input".into()).spawn(move ||{
             while let Ok(bytes)=rx.recv(){
                 if writer.write_all(&bytes).is_err(){break}
             }
-            done.store(true,Ordering::Release);
+            link.tell(|s|s.done=true);
             let _=writer.shutdown(std::net::Shutdown::Both);
         })?;
-        let (out,visible,done,latest)=(link.output.clone(),link.visible.clone(),link.done.clone(),link.latest.clone());
+        let (out,link)=(me.output.clone(),me.link.clone());
         std::thread::Builder::new().name("rdp-frames".into()).spawn(move ||{
-            while !done.load(Ordering::Acquire) {
-                if !visible.load(Ordering::Relaxed){
-                    std::thread::sleep(Duration::from_millis(40));
-                    continue
-                }
+            let mut screen=Screen::default();
+            while link.wait() {
                 let start=Instant::now();
                 if out.send(b"F\n".to_vec()).is_err(){break}
-                let Ok(update)=receive(&mut reader) else {break};
-                {
-                    let mut pending=latest.lock().unwrap();
-                    if update.frame.is_some(){pending.frame=update.frame;}
-                    if update.cursor.is_some(){pending.cursor=update.cursor;}
-                    if update.status!=0 {
-                        pending.status=update.status;pending.text=update.text;pending.picture=update.picture;
-                    }
-                }
+                let Ok(update)=receive(&mut reader,&mut screen) else {break};
+                link.tell(|s|s.update=Some(update));
+                wake();
+                // At most 60 pictures per second.
                 std::thread::sleep(Duration::from_millis(16).saturating_sub(start.elapsed()));
             }
-            done.store(true,Ordering::Release);
+            link.tell(|s|s.done=true);
+            wake();
         })?;
-        Ok(link)
+        Ok(me)
     }
 }
 impl Drop for Stream {
     fn drop(&mut self){
-        self.done.store(true,Ordering::Release);
+        self.link.tell(|s|s.done=true);
         let _=self.socket.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -144,36 +200,58 @@ struct Bridge {
     stream:Option<Stream>,
 }
 impl Bridge {
-    fn poll(&mut self,visible:bool)->io::Result<Update> {
+    fn poll(&mut self,id:u64,visible:bool)->io::Result<Update> {
         if self.stream.is_none(){
             match self.listener.accept(){
-                Ok((s,_))=>{s.set_nonblocking(false)?;self.stream=Some(Stream::new(s)?);}
+                Ok((s,_))=>{s.set_nonblocking(false)?;self.stream=Some(Stream::new(s,move ||wake(id))?);}
                 Err(e) if e.kind()==io::ErrorKind::WouldBlock=>return Ok(Update::default()),
                 Err(e)=>return Err(e),
             }
         }
-        let link=self.stream.as_ref().unwrap();
-        link.visible.store(visible,Ordering::Relaxed);
-        if link.done.load(Ordering::Acquire){return Err(io::ErrorKind::UnexpectedEof.into())}
-        Ok(std::mem::take(&mut *link.latest.lock().unwrap()))
+        let link=&self.stream.as_ref().unwrap().link;
+        let mut result=Err(io::ErrorKind::UnexpectedEof.into());
+        link.tell(|s|{
+            s.visible=visible;
+            let update=s.update.take();
+            // The last news of a session that has ended still counts.
+            if !s.done || update.is_some() {result=Ok(update.unwrap_or_default());}
+        });
+        result
     }
+}
+
+// All desktops by number, for the threads that have news for one of them.
+thread_local! {
+    static ALL:RefCell<Vec<Weak<Desktop>>>=const {RefCell::new(Vec::new())};
+}
+fn wake(id:u64) {
+    glib::idle_add_full(glib::Priority::DEFAULT,move ||{
+        let found=ALL.with(|all|{
+            all.borrow_mut().retain(|d|d.strong_count()>0);
+            all.borrow().iter().filter_map(Weak::upgrade).find(|d|d.id==id)
+        });
+        if let Some(d)=found {d.look();}
+        glib::ControlFlow::Break
+    });
 }
 
 // The desktop that gets the shortcuts of the whole computer, such as Alt+Tab. Only
 // one can have the focus, so one entry is enough for all windows. Replacing it
 // returns the shortcuts of the old window first.
 thread_local! {
-    static KEYS:RefCell<Option<(u64,gdk::Toplevel)>> = const { RefCell::new(None) };
+    static KEYS:RefCell<Option<(u64,gdk::Toplevel,glib::SignalHandlerId)>> = const { RefCell::new(None) };
     static IDS:Cell<u64> = const { Cell::new(0) };
 }
 fn hold(id:u64,want:Option<gdk::Toplevel>) {
     KEYS.with(|keys|{
-        let old=keys.borrow().clone();
-        let mine=old.as_ref().is_some_and(|(owner,_)|*owner==id);
-        if match &want {Some(top)=>mine && old.as_ref().is_some_and(|(_,t)|t==top),None=>!mine} {return}
-        if let Some((_,top))=old {top.restore_system_shortcuts();}
-        if let Some(top)=&want {top.inhibit_system_shortcuts(None::<&gdk::Event>);}
-        keys.replace(want.map(|top|(id,top)));
+        let same=keys.borrow().as_ref().is_some_and(|(owner,top,_)|*owner==id && want.as_ref().is_none_or(|w|w==top));
+        if same==want.is_some() {return}
+        if let Some((_,top,watch))=keys.take() {top.disconnect(watch);top.restore_system_shortcuts();}
+        let Some(top)=want else {return};
+        // The answer of the user or of the system can come much later.
+        let watch=top.connect_shortcuts_inhibited_notify(move |_|wake(id));
+        top.inhibit_system_shortcuts(None::<&gdk::Event>);
+        keys.replace(Some((id,top,watch)));
     });
 }
 // The right Ctrl key, pressed and released with nothing in between, as in FreeRDP.
@@ -184,7 +262,7 @@ fn alone(down:&Cell<bool>,code:u32,pressed:bool)->bool {
 }
 
 pub struct Desktop {
-    pub area:gtk::DrawingArea,
+    pub area:Canvas,
     toggle:gtk::ToggleButton,
     stack:gtk::Stack,
     tools:gtk::Box,
@@ -206,7 +284,9 @@ pub struct Desktop {
     left:Cell<Option<Instant>>,
     // The last copy made on this computer.
     copied:Cell<Option<Instant>>,
+    // When the desktop went out of sight, and when it came back after a while.
     seen:Cell<Option<Instant>>,
+    shown:Cell<bool>,
     resumed:Cell<Option<Instant>>,
     note_until:Cell<Option<Instant>>,
     watch:RefCell<Option<(gdk::Clipboard,glib::SignalHandlerId)>>,
@@ -221,16 +301,18 @@ pub struct Desktop {
     held:Cell<Option<Instant>>,
     keys:gtk::Label,
     alt_tab:gtk::Button,
-    size:Cell<(i32,i32)>,
-    frame:RefCell<Option<cairo::ImageSurface>>,
     bridge:RefCell<Option<Bridge>>,
+    // Waits for the helper to connect.
+    accept:Cell<Option<glib::SourceId>>,
+    // The next planned look at everything.
+    due:Cell<Option<Instant>>,
 }
 impl Desktop {
     pub fn new(view:&gtk::Box,scroll:&gtk::ScrolledWindow,bar:&gtk::Box,p:&crate::session::Profile)->Rc<Self> {
         let stack=gtk::Stack::new();
         stack.set_vexpand(true);
         stack.add_named(scroll,Some("console"));
-        let area=gtk::DrawingArea::builder().focusable(true).hexpand(true).vexpand(true).build();
+        let area=Canvas::new();
         area.add_css_class("tf-remote");
         stack.add_named(&area,Some("desktop"));
         view.append(&stack);
@@ -244,12 +326,12 @@ impl Desktop {
         let d=Rc::new(Self{area,toggle,stack,tools,status:gtk::Label::new(None),
             shared:p.clipboard,dynamic:p.rdp_options.dynamic,generation:Cell::new(0),
             get_until:Cell::new(None),last:RefCell::new(None),ours:RefCell::new(None),taking:Cell::new(false),locked:Cell::new(None),send_until:Cell::new(None),
-            started:Cell::new(None),left:Cell::new(None),copied:Cell::new(None),seen:Cell::new(None),resumed:Cell::new(None),
+            started:Cell::new(None),left:Cell::new(None),copied:Cell::new(None),seen:Cell::new(None),shown:Cell::new(false),resumed:Cell::new(None),
             note_until:Cell::new(None),watch:RefCell::new(None),pending:Cell::new(None),
             id:IDS.with(|n|{n.set(n.get()+1);n.get()}),grab:!p.rdp_options.no_grab,freed:Cell::new(None),over:Cell::new(false),x11:gdk::Display::default().is_some_and(|d|d.type_().name()=="GdkX11Display"),lone:Cell::new(false),held:Cell::new(None),
             keys:gtk::Label::new(None),alt_tab:gtk::Button::with_label("Alt+Tab"),
-            size:Cell::new((1280,720)),
-            frame:RefCell::new(None),bridge:RefCell::new(None)});
+            bridge:RefCell::new(None),accept:Cell::new(None),due:Cell::new(None)});
+        ALL.with(|all|all.borrow_mut().push(Rc::downgrade(&d)));
         let weak=Rc::downgrade(&d);
         d.toggle.connect_toggled(move |b|if let Some(d)=weak.upgrade(){
             let focus=b.has_focus() || d.stack.focus_child().is_some();
@@ -260,36 +342,56 @@ impl Desktop {
                 else if let Some(console)=d.stack.child_by_name("console"){console.child_focus(gtk::DirectionType::TabForward);}
             }
         });
-        let weak=Rc::downgrade(&d);
-        d.area.set_draw_func(move |_,ctx,_,_|if let Some(d)=weak.upgrade(){
-            ctx.set_source_rgb(0.,0.,0.);
-            let _=ctx.paint();
-            if let Some(surface)=d.frame.borrow().as_ref(){
-                let (x,y,k)=d.geometry();
-                ctx.translate(x,y);
-                ctx.scale(k,k);
-                let _=ctx.set_source_surface(surface,0.,0.);
-                let _=ctx.paint();
-            };
-        });
         d.controls();
         d.controllers();
+        // Everything that decides about pictures, keys and sizes.
         let weak=Rc::downgrade(&d);
-        glib::timeout_add_local(Duration::from_millis(16),move ||{
-            let Some(d)=weak.upgrade() else{return glib::ControlFlow::Break};
-            d.update();
-            d.keyboard();
-            glib::ControlFlow::Continue
-        });
+        let soon=move ||if let Some(d)=weak.upgrade() {d.soon();};
+        let (a,b,c)=(soon.clone(),soon.clone(),soon.clone());
+        d.area.connect_map(move |_|a());
+        d.area.connect_unmap(move |_|b());
+        d.area.connect_has_focus_notify(move |_|c());
+        let (a,b)=(soon.clone(),soon);
+        d.stack.connect_map(move |_|a());
+        d.stack.connect_unmap(move |_|b());
         d
     }
-    pub fn start(&self,args:&mut Vec<String>)->io::Result<()> {
+    // Look at everything after a moment. Several reasons in a row need one look.
+    fn soon(self:&Rc<Self>) {self.later(Duration::from_millis(16));}
+    fn later(self:&Rc<Self>,wait:Duration) {
+        let at=Instant::now()+wait;
+        if self.due.get().is_some_and(|t|t<=at) {return}
+        self.due.set(Some(at));
+        let weak=Rc::downgrade(self);
+        glib::timeout_add_local_once(wait,move ||if let Some(d)=weak.upgrade() {
+            // Something earlier took its place.
+            if d.due.get()==Some(at) {d.due.set(None);d.look();}
+        });
+    }
+    fn look(self:&Rc<Self>) {
+        self.update();
+        self.keyboard();
+        // Some things end at a certain time. Nothing else needs a clock.
+        let now=Instant::now();
+        let hidden=self.seen.get().filter(|_|!self.shown.get() && self.bridge.borrow().is_some()).map(|t|t+LATE);
+        let size=self.pending.get().filter(|_|self.shown.get()).map(|p|p.2+SETTLE);
+        let held=self.held.get().map(|t|t+REFUSED);
+        if let Some(t)=[self.get_until.get(),self.note_until.get(),hidden,size,held].into_iter().flatten().filter(|t|*t>now).min() {
+            self.later(t-now+Duration::from_millis(5));
+        }
+    }
+    pub fn start(self:&Rc<Self>,args:&mut Vec<String>)->io::Result<()> {
         self.stop();
         let dir=tempfile::Builder::new().prefix("tf-rdp-").tempdir()?;
         std::fs::set_permissions(dir.path(),std::fs::Permissions::from_mode(0o700))?;
         let path=dir.path().join("view");
         let listener=UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
+        let weak=Rc::downgrade(self);
+        self.accept.set(Some(glib::unix_fd_add_local(listener.as_raw_fd(),glib::IOCondition::IN,move |_,_|{
+            if let Some(d)=weak.upgrade() {d.accept.take();d.look();}
+            glib::ControlFlow::Break
+        })));
         self.bridge.replace(Some(Bridge{_dir:dir,listener,stream:None}));
         let (at,flag)=if args[0]=="/usr/bin/python3" {(4,"--native-view")}else{(1,"--native-rdp")};
         args.splice(at..at,[flag.to_string(),path.to_string_lossy().into_owned()]);
@@ -300,11 +402,11 @@ impl Desktop {
     // the end of the session all return the keys. X11 keeps the focus in a window
     // that has the keyboard, so there the pointer decides, also as in FreeRDP.
     fn keyboard(&self){
-        let want=self.grab && self.freed.get().is_none() && (self.over.get() || !self.x11) && self.frame.borrow().is_some() && self.area.is_mapped() && self.area.has_focus();
+        let want=self.grab && self.freed.get().is_none() && (self.over.get() || !self.x11) && self.area.filled() && self.area.is_mapped() && self.area.has_focus();
         let top=if want {self.area.native().and_then(|n|n.surface()).and_then(|s|s.downcast::<gdk::Toplevel>().ok())} else {None};
         let now=Instant::now();
         // Some systems ask the user first, or refuse.
-        let refused=self.held.get().is_some_and(|t|now-t>Duration::from_secs(2)) && top.as_ref().is_some_and(|t|!t.is_shortcuts_inhibited());
+        let refused=self.held.get().is_some_and(|t|now-t>REFUSED) && top.as_ref().is_some_and(|t|!t.is_shortcuts_inhibited());
         if refused {self.alt_tab.set_visible(true);}
         else if top.as_ref().is_some_and(|t|t.is_shortcuts_inhibited()) {self.alt_tab.set_visible(false);}
         if top.is_none() && self.held.get().is_none() {return}
@@ -323,14 +425,18 @@ impl Desktop {
         self.ours.take();
         self.area.set_cursor(None);
         self.status.set_text("");
+        if let Some(source)=self.accept.take() {source.remove();}
         self.bridge.take();
-        self.frame.take();
+        self.area.clear();
+        self.shown.set(false);
         self.toggle.set_active(false);
         self.toggle.set_sensitive(false);
     }
     fn note(&self,text:&str){
         self.status.set_text(text);
         self.note_until.set(Some(Instant::now()+Duration::from_secs(5)));
+        // Clears it again.
+        wake(self.id);
     }
     // Offer the local text or picture to the remote side. The worker keeps it
     // until a program there pastes. Only the focused desktop gets it.
@@ -457,24 +563,25 @@ impl Desktop {
         }
     }
     fn update(self:&Rc<Self>){
-        let visible=self.stack.is_mapped() && (self.area.is_mapped() || self.frame.borrow().is_none());
+        let visible=self.stack.is_mapped() && (self.area.is_mapped() || !self.area.filled());
         let result={
             let mut link=self.bridge.borrow_mut();
             let Some(link)=link.as_mut() else{return};
             // Text copied just before a tab change can still be on its way.
             let now=Instant::now();
-            if visible {
-                if !self.seen.get().is_some_and(|t|now-t<Duration::from_secs(3)) {self.resumed.set(Some(now));}
-                self.seen.set(Some(now));
+            let recent=self.seen.get().is_some_and(|t|now-t<LATE);
+            if self.shown.replace(visible)!=visible {
+                if visible && !recent {self.resumed.set(Some(now));}
+                if !visible {self.seen.set(Some(now));}
             }
-            let late=self.shared && self.seen.get().is_some_and(|t|now-t<Duration::from_secs(3));
-            link.poll(visible || late)
+            let late=self.shared && !visible && self.seen.get().is_some_and(|t|now-t<LATE);
+            link.poll(self.id,visible || late)
         };
         let Ok(update)=result else {self.stop();return};
-        if let Some(Frame{w,h,pixels})=update.frame {
-            let Ok(surface)=cairo::ImageSurface::create_for_data(pixels,cairo::Format::Rgb24,w,h,w*4) else {self.stop();return};
-            self.size.set((w,h));
-            if self.frame.replace(Some(surface)).is_none(){
+        if !update.tiles.is_empty() {
+            let first=!self.area.filled();
+            self.area.update(update.size,update.tiles);
+            if first {
                 self.toggle.set_sensitive(true);
                 self.toggle.set_active(true);
                 self.started.set(Some(Instant::now()));
@@ -484,7 +591,6 @@ impl Desktop {
                         self.area.height().clamp(200,2160),Instant::now())));
                 }
             }
-            self.area.queue_draw();
         }
         if let Some(shape)=update.cursor {self.point(shape);}
         if self.shared {
@@ -512,7 +618,7 @@ impl Desktop {
             }
         }
         if let Some((w,h,t))=self.pending.get(){
-            if visible && t.elapsed()>=Duration::from_millis(250) {
+            if visible && t.elapsed()>=SETTLE {
                 self.pending.set(None);
                 self.send(&format!("D {w} {h}\n"));
             }
@@ -535,8 +641,8 @@ impl Desktop {
         }
         if self.dynamic {
             let weak=Rc::downgrade(self);
-            self.area.connect_resize(move |_,w,h|if let Some(d)=weak.upgrade(){
-                if w>0 && h>0 {d.pending.set(Some((w.clamp(200,3840)&!1,h.clamp(200,2160),Instant::now())));}
+            self.area.on_resize(move |w,h|if let Some(d)=weak.upgrade(){
+                if w>0 && h>0 {d.pending.set(Some((w.clamp(200,3840)&!1,h.clamp(200,2160),Instant::now())));d.soon();}
             });
         }
         if !self.shared{return}
@@ -563,11 +669,6 @@ impl Desktop {
             d.send("G\n");
         });
     }
-    fn geometry(&self)->(f64,f64,f64){
-        let (w,h)=(self.area.width() as f64,self.area.height() as f64);
-        let scale=(w/self.size.get().0 as f64).min(h/self.size.get().1 as f64).max(0.001);
-        ((w-scale*self.size.get().0 as f64)/2.,(h-scale*self.size.get().1 as f64)/2.,scale)
-    }
     fn send(&self,msg:&str){self.bytes(msg.as_bytes().to_vec());}
     fn bytes(&self,msg:Vec<u8>){
         if let Some(link)=self.bridge.borrow().as_ref().and_then(|b|b.stream.as_ref()){
@@ -575,9 +676,10 @@ impl Desktop {
         }
     }
     fn motion(&self,x:f64,y:f64){
-        let (left,top,k)=self.geometry();
-        let x=(((x-left)/k) as i32).clamp(0,self.size.get().0-1);
-        let y=(((y-top)/k) as i32).clamp(0,self.size.get().1-1);
+        let ((left,top,k),(w,h))=(self.area.place(),self.area.size());
+        if w==0 {return}
+        let x=(((x-left)/k) as i32).clamp(0,w-1);
+        let y=(((y-top)/k) as i32).clamp(0,h-1);
         self.send(&format!("M {x} {y}\n"));
     }
     fn controllers(self:&Rc<Self>){
@@ -585,15 +687,15 @@ impl Desktop {
         let weak=Rc::downgrade(self);
         motion.connect_motion(move |_,x,y|if let Some(d)=weak.upgrade(){d.motion(x,y)});
         let weak=Rc::downgrade(self);
-        motion.connect_enter(move |_,_,_|if let Some(d)=weak.upgrade(){d.over.set(true);});
+        motion.connect_enter(move |_,_,_|if let Some(d)=weak.upgrade(){d.over.set(true);d.soon();});
         let weak=Rc::downgrade(self);
-        motion.connect_leave(move |_|if let Some(d)=weak.upgrade(){d.over.set(false);});
+        motion.connect_leave(move |_|if let Some(d)=weak.upgrade(){d.over.set(false);d.soon();});
         self.area.add_controller(motion);
         let click=gtk::GestureClick::new();
         click.set_button(0);
         let weak=Rc::downgrade(self);
         click.connect_pressed(move |g,_,x,y|if let Some(d)=weak.upgrade(){
-            d.freed.set(None);d.lone.set(false);
+            d.freed.set(None);d.lone.set(false);d.soon();
             d.area.grab_focus();d.motion(x,y);d.send(&format!("B {} 1\n",g.current_button()));
         });
         let weak=Rc::downgrade(self);
@@ -619,7 +721,7 @@ impl Desktop {
         let weak=Rc::downgrade(self);
         keys.connect_key_released(move |_,_,code,_|if let Some(d)=weak.upgrade(){
             d.send(&format!("K {code} 0\n"));
-            if alone(&d.lone,code,false) {d.freed.set(Some(Instant::now()));}
+            if alone(&d.lone,code,false) {d.freed.set(Some(Instant::now()));d.soon();}
         });
         self.area.add_controller(keys);
         let focus=gtk::EventControllerFocus::new();
@@ -629,6 +731,7 @@ impl Desktop {
             // On X11, returning the keys moves the focus for a moment.
             if d.freed.get().is_some_and(|t|t.elapsed()>Duration::from_millis(500)) {d.freed.set(None);}
             d.lone.set(false);
+            d.soon();
         });
         let weak=Rc::downgrade(self);
         focus.connect_enter(move |_|if let Some(d)=weak.upgrade(){
@@ -641,6 +744,7 @@ impl Desktop {
 
 impl Drop for Desktop {
     fn drop(&mut self){
+        if let Some(source)=self.accept.take() {source.remove();}
         hold(self.id,None);
         if let Some((clipboard,id))=self.watch.take() {clipboard.disconnect(id);}
     }
@@ -659,50 +763,87 @@ mod tests {
         assert!(!run(&[(54,true),(105,true),(54,false),(105,false)]));
         assert!(!run(&[(37,true),(37,false)]) && !run(&[(105,false)]));
     }
+    // One part of the picture as the helper sends it.
+    fn part(x:u16,y:u16,w:u16,h:u16,value:u8)->Vec<u8> {
+        let mut out:Vec<u8>=[x,y,w,h].iter().flat_map(|v|v.to_be_bytes()).collect();
+        out.resize(8+usize::from(w)*usize::from(h)*4,value);
+        out
+    }
+    fn picture_of(w:u16,h:u16,parts:&[Vec<u8>])->Vec<u8> {
+        let mut out=vec![1];
+        for v in [w,h,0,0,parts.len() as u16] {out.extend(v.to_be_bytes());}
+        out.extend(parts.concat());
+        out
+    }
     #[test]
     fn native_frames_and_text(){
-        let mut frame=vec![1,0,200,0,201,0,0,0,0];
-        frame.resize(9+200*201*4,7);
-        let got=receive(&mut &frame[..]).unwrap().frame.unwrap();
-        assert_eq!((got.w,got.h,got.pixels[0]),(200,201,7));
-        assert!(receive(&mut &frame[..10]).is_err());
-        let oversized=[1,255,255,255,255,0,0,0,0];
-        assert!(receive(&mut &oversized[..]).is_err());
+        let mut screen=Screen::default();
+        let got=receive(&mut &picture_of(600,300,&[part(0,0,600,300,7)])[..],&mut screen).unwrap();
+        assert_eq!((got.size,got.tiles.len(),screen.pixels[..4].to_vec()),((600,300),6,vec![7,7,7,255]));
+        assert_eq!((got.tiles[5].0,got.tiles[5].1.width(),got.tiles[5].1.height()),(5,600-512,300-256));
+        // A small change replaces only the tiles that it touches.
+        let got=receive(&mut &picture_of(600,300,&[part(250,10,10,2,9),part(599,299,1,1,3)])[..],&mut screen).unwrap();
+        assert_eq!(got.tiles.iter().map(|t|t.0).collect::<Vec<_>>(),[0,1,5]);
+        let at=|x:usize,y:usize|screen.pixels[(y*600+x)*4];
+        assert_eq!((at(249,10),at(250,10),at(259,11),at(260,11),at(255,12),at(599,299)),(7,9,9,7,7,3));
+        for bad in [part(599,0,2,1,1),part(0,299,1,2,1),part(0,0,0,1,1)] {
+            assert!(receive(&mut &picture_of(600,300,&[bad])[..],&mut screen).is_err());
+        }
+        assert!(receive(&mut &picture_of(600,300,&[])[..],&mut screen).is_err());
+        // Another size starts again.
+        let got=receive(&mut &picture_of(200,200,&[part(0,0,1,1,1)])[..],&mut screen).unwrap();
+        assert_eq!((got.tiles.len(),screen.pixels.len(),screen.pixels[4..8].to_vec()),(1,160000,vec![0,0,0,255]));
+        let mut read=|bytes:&[u8]|receive(&mut &bytes[..],&mut screen);
+        assert!(read(&picture_of(200,200,&[part(0,0,200,200,1)])[..100]).is_err());
+        assert!(read(&[1,255,255,255,255,0,0,0,0]).is_err());
         let mut shape=vec![32,0,200,0,200,0,0,0,0, 0,1,0,1,0,0,0,0, 1,2,3,4];
-        let got=receive(&mut &shape[..]).unwrap().cursor.unwrap();
+        let got=read(&shape).unwrap().cursor.unwrap();
         assert_eq!((got.w,got.h,got.bgra),(1,1,vec![1,2,3,4]));
         shape[9]=9;
-        assert!(receive(&mut &shape[..]).is_err());
-        let huge_picture=[18,0,200,0,200,255,0,0,0];
-        assert!(receive(&mut &huge_picture[..]).is_err());
-        let bad_length=[2,0,200,0,200,0,0,0,3];
-        assert!(receive(&mut &bad_length[..]).is_err());
+        assert!(read(&shape).is_err());
+        assert!(read(&[18,0,200,0,200,255,0,0,0]).is_err());
+        assert!(read(&[2,0,200,0,200,0,0,0,3]).is_err());
         let text="Árvíz\n📋";
         let wire=send_text(text).unwrap();
         let body=wire.splitn(2,|&b|b==b'\n').nth(1).unwrap();
         let mut header=vec![2,0,200,0,200];
         header.extend((body.len() as u32).to_be_bytes());
         header.extend_from_slice(body);
-        assert_eq!(receive(&mut &header[..]).unwrap().text.as_deref(),Some(text));
+        assert_eq!(read(&header).unwrap().text.as_deref(),Some(text));
         assert!(send_text(&"x".repeat(LIMIT)).is_none());
     }
     #[test]
     fn input_during_partial_frame(){
         let (a,mut b)=UnixStream::pair().unwrap();
-        let stream=Stream::new(a).unwrap();
-        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        stream.visible.store(true,Ordering::Relaxed);
+        let (tell,woken)=mpsc::channel();
+        let stream=Stream::new(a,move ||{let _=tell.send(());}).unwrap();
+        b.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
         let mut tag=[0;2];
+        // Nobody asks for a picture while the desktop is out of sight.
+        assert!(b.read_exact(&mut tag).is_err());
+        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.link.tell(|s|s.visible=true);
         b.read_exact(&mut tag).unwrap();
         assert_eq!(&tag,b"F\n");
-        b.write_all(&[1,0,200,0,200,0,0,0,0]).unwrap();
-        b.write_all(&[7;1024]).unwrap();
+        let data=picture_of(200,200,&[part(0,0,200,200,9)]);
+        b.write_all(&data[..1024]).unwrap();
         stream.output.send(b"R\n".to_vec()).unwrap();
         b.read_exact(&mut tag).unwrap();
         assert_eq!(&tag,b"R\n");
-        b.write_all(&vec![9;200*200*4-1024]).unwrap();
+        b.write_all(&data[1024..]).unwrap();
+        woken.recv_timeout(Duration::from_secs(3)).unwrap();
+        // The next request waits until the window has taken this picture.
+        b.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        assert!(b.read_exact(&mut tag).is_err());
+        let mut got=None;
+        stream.link.tell(|s|got=s.update.take());
+        assert_eq!(got.unwrap().tiles.len(),1);
+        b.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         b.read_exact(&mut tag).unwrap();
-        let frame=stream.latest.lock().unwrap().frame.take().unwrap();
-        assert_eq!((frame.pixels[0],frame.pixels[159999]),(7,9));
+        assert_eq!(&tag,b"F\n");
+        // The end wakes the window too.
+        drop(b);
+        woken.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(!stream.link.wait());
     }
 }

@@ -6,12 +6,16 @@ main,term,files=[(root/f'{name}.rs').read_text() for name in ('main','terminal',
 route=main.split('fn tab_action(',1)[1].split('"sftp"=>{',1)[1].split('"right"|"below"',1)[0]
 assert 'book.nth_page(book.current_page())' in route and '"session.sftp"' in route and '"files.sftp"' in route
 assert 'selected()' not in route and 'u.activate(' not in route
-assert main.index('if u.tab_action(&w,&u.tabs,id) {return;}')<main.index('"sftp" => u.editor("sftp-other")')
+assert main.index('if u.tab_action(&w,&u.tabs,id) {return;}')<main.index('"sftp" => if !files::ask_selected(&w,&u.tabs) {u.editor("sftp-other");}')
+# The selected connection counts only if the tab has no server, and only after a question.
+ask=files.split('pub fn ask_selected(',1)[1].split('\n}\n',1)[0]
+assert 'crate::detach::detached(tabs)' in ask and 'confirm_host(' in ask and 'open(' not in ask
+assert term.index('sftp_target(p.state.get(),p.spec.remote.as_ref())')<term.index('crate::files::ask_selected(&win,&tabs)')
 assert 'ssh(sftp_only)' in main
 assert '("SFTP files","sftp-selected")' in main and '"sftp-selected" => u.activate(true)' in main
 assert 'for id in ["sftp",' in term and 'sftp_target(p.state.get(),p.spec.remote.as_ref())' in term
 assert 'self.current.borrow().upgrade()' in term and 'crate::files::confirm_host' in term
-assert 'open(&tabs,&remote.title(),&remote)' in files
+assert 'open(&tabs,&name,&remote)' in files
 assert '"win.sftp-other"' in files and '"win.sftp-other"' in term
 print('SFTP toolbar, active-pane, explicit tree and manual destination wiring checks passed.')
 fg=(root/'foreground.rs').read_text()

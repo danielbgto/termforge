@@ -4,8 +4,8 @@ use gtk::{prelude::*,Orientation::Horizontal};
 type Icon=(&'static str,&'static str);
 
 fn kind(name:&str,folder:bool,link:bool)->Icon {
+    if folder {return ("folder-symbolic",if link {"violet"} else {"amber"});}
     if link {return ("insert-link-symbolic","violet");}
-    if folder {return ("folder-symbolic","amber");}
     let lower=name.to_ascii_lowercase();
     let ext=lower.rsplit_once('.').map(|(_,e)|e).unwrap_or("");
     match lower.as_str() {
@@ -62,8 +62,15 @@ fn picture((symbol,colour):Icon,size:i32)->gtk::Image {
     image.add_css_class(&format!("tf-file-{colour}"));
     image
 }
-pub(super) fn file(name:&str,folder:bool,link:bool)->gtk::Image {
-    picture(kind(name,folder,link),18)
+pub(super) fn blank()->gtk::Image {
+    let image=gtk::Image::new();
+    image.set_pixel_size(18);
+    image
+}
+pub(super) fn file(image:&gtk::Image,name:&str,folder:bool,link:bool) {
+    let (symbol,colour)=kind(name,folder,link);
+    image.set_from_gicon(&crate::icons::themed(symbol));
+    image.set_css_classes(&[&format!("tf-file-{colour}")]);
 }
 pub(super) fn caption(label:&str,heading:bool)->gtk::Box {
     let line=gtk::Box::new(Horizontal,if heading {7} else {5});
@@ -84,7 +91,7 @@ pub(super) fn button(label:&str)->gtk::Button {
 #[test]
 fn file_categories() {
     assert_eq!(kind("logs.sql",true,false).0,"folder-symbolic");
-    assert_eq!(kind("folder",true,true).0,"insert-link-symbolic");
+    assert_eq!((kind("folder",true,true),kind("file.sql",false,true).0),(("folder-symbolic","violet"),"insert-link-symbolic"));
     assert_eq!(kind("archive.LOG.GZ",false,false).0,"package-x-generic-symbolic");
     assert_eq!(kind("db.SQL",false,false).0,"drive-multidisk-symbolic");
     assert_eq!(kind("service.log.2",false,false).0,"view-list-symbolic");

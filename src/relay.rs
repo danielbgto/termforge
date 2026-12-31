@@ -32,6 +32,20 @@ fn size()->io::Result<libc::winsize> {
     }
 }
 
+// A new window size, the end of the program and a change of the highlighting switch
+// arrive as signals. So a session without output needs no processor time.
+fn signals()->io::Result<File> {
+    unsafe {
+        let mut set:libc::sigset_t=std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for s in [libc::SIGWINCH,libc::SIGCHLD] {libc::sigaddset(&mut set,s);}
+        check(libc::sigprocmask(libc::SIG_BLOCK,&set,std::ptr::null_mut()))?;
+        let fd=libc::signalfd(-1,&set,libc::SFD_NONBLOCK|libc::SFD_CLOEXEC);
+        check(fd)?;
+        Ok(File::from_raw_fd(fd))
+    }
+}
+
 fn run()->io::Result<i32> {
     let mut args=env::args_os().skip(2);
     let mut native=env::args().nth(1).as_deref()==Some(FLAG);
@@ -48,6 +62,8 @@ fn run()->io::Result<i32> {
     let rules=native.then(Rules::load);
     for note in rules.iter().flat_map(|r|&r.notes).take(3) {eprintln!("Highlighting: {note}");}
     let program=args.next().ok_or_else(||io::Error::other("missing program"))?;
+    // Before the first look at the size and the switch, so that no change gets lost.
+    let signals=signals()?;
     let ws=size()?;
     let (master,slave,original)=unsafe {
         let mut attrs:libc::termios=std::mem::zeroed();
@@ -72,13 +88,16 @@ fn run()->io::Result<i32> {
         check(libc::tcsetattr(0,libc::TCSANOW,&raw))?;
         // Only async-signal-safe syscalls between fork and exec.
         cmd.pre_exec(|| {
+            let mut none:libc::sigset_t=std::mem::zeroed();
+            libc::sigemptyset(&mut none);
+            check(libc::sigprocmask(libc::SIG_SETMASK,&none,std::ptr::null_mut()))?;
             check(libc::setsid())?;
             check(libc::ioctl(0,libc::TIOCSCTTY,0))
         });
     }
     let mut child=cmd.spawn()?;
     drop(cmd); // Release the parent's copies of the slave.
-    let result=pump(master,ws,&mut child,rules.map(Filter::new),writer,switch);
+    let result=pump(master,signals,ws,&mut child,rules.map(Filter::new),writer,switch);
     if !matches!(result,Ok(true)) {
         let _=child.kill();
     }
@@ -107,11 +126,12 @@ fn redraws(data:&[u8])->bool {
     false
 }
 
-fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filter:Option<Filter>,mut writer:Option<crate::record::Writer>,switch:Option<std::path::PathBuf>)->io::Result<bool> {
+fn pump(mut master:File,mut signals:File,mut old:libc::winsize,child:&mut process::Child,mut filter:Option<Filter>,mut writer:Option<crate::record::Writer>,switch:Option<std::path::PathBuf>)->io::Result<bool> {
     let fd=master.as_raw_fd();
     let mut checked=Instant::now();
     let mut kept=None::<Instant>;
-    let mut looked=None::<Instant>;
+    let mut look=true;
+    let mut gone=false;
     let mut input=[0u8;8192];
     let mut output=[0u8;16384];
     let mut painted=Vec::with_capacity(32768);
@@ -120,17 +140,25 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
     loop {
         let mut poll=[
             libc::pollfd{fd:0,events:if first==end {libc::POLLIN} else {0},revents:0},
-            libc::pollfd{fd,events:libc::POLLIN | if first<end {libc::POLLOUT} else {0},revents:0}
+            libc::pollfd{fd,events:libc::POLLIN | if first<end {libc::POLLOUT} else {0},revents:0},
+            libc::pollfd{fd:signals.as_raw_fd(),events:libc::POLLIN,revents:0},
         ];
-        let timeout=match &filter {Some(f) if f.waiting()=>if f.typing() {5} else {16},_=>120};
+        // Text that waits for more goes out after a moment. After the program has ended,
+        // its last output still arrives. Otherwise wait until something happens.
+        let timeout=match &filter {Some(f) if f.waiting()=>if f.typing() {5} else {16},_ if gone=>120,_=>-1};
         let timeout=kept.map_or(timeout,|t|timeout.min(TOGETHER.saturating_sub(t.elapsed()).as_millis() as i32));
-        let n=unsafe {libc::poll(poll.as_mut_ptr(),2,timeout)};
+        let n=unsafe {libc::poll(poll.as_mut_ptr(),poll.len() as libc::nfds_t,timeout)};
         if n<0 {
             let e=io::Error::last_os_error();
             if e.kind()==io::ErrorKind::Interrupted {continue;}
             return Err(e);
         }
         if poll[0].revents & (libc::POLLHUP|libc::POLLERR|libc::POLLNVAL)!=0 {return Ok(false);}
+        if poll[2].revents!=0 {
+            while signals.read(&mut [0;1024]).is_ok_and(|n|n>0) {}
+            gone=gone || child.try_wait()?.is_some();
+            look=true;
+        }
         let now=size()?;
         if (old.ws_row,old.ws_col,old.ws_xpixel,old.ws_ypixel)!=
            (now.ws_row,now.ws_col,now.ws_xpixel,now.ws_ypixel) {
@@ -138,11 +166,8 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
             old=now;
         }
         // The toolbar turns highlighting on or off in this session.
-        if let (Some(f),Some(path))=(&mut filter,&switch) {
-            if looked.is_none_or(|t|t.elapsed().as_millis()>=200) {
-                if let Some(on)=engine::read(path) {f.enable(on);}
-                looked=Some(Instant::now());
-            }
+        if let (Some(f),Some(path),true)=(&mut filter,&switch,std::mem::take(&mut look)) {
+            if let Some(on)=engine::read(path) {f.enable(on);}
         }
         let mut done=false;
         if poll[1].revents & (libc::POLLIN|libc::POLLHUP|libc::POLLERR)!=0 {
@@ -150,6 +175,8 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
                 Ok(0)=>done=true,
                 Ok(len)=>{
                     if let Some(w)=&mut writer {w.output(&output[..len]);}
+                    // Changed rules apply to the next output, also if that never pauses.
+                    if let Some(f)=filter.as_mut().filter(|_|checked.elapsed().as_secs()>=2) {f.refresh();checked=Instant::now();}
                     if let Some(f)=&mut filter {f.push(&output[..len],&mut painted);}
                     else {painted.extend_from_slice(&output[..len]);}
                 },
@@ -157,11 +184,9 @@ fn pump(mut master:File,mut old:libc::winsize,child:&mut process::Child,mut filt
                 Err(e) if matches!(e.kind(),io::ErrorKind::WouldBlock|io::ErrorKind::Interrupted)=>{},
                 Err(e)=>return Err(e),
             }
-        } else if n==0 && child.try_wait()?.is_some() {done=true;}
+        } else if n==0 && gone {done=true;}
         if let Some(f)=&mut filter {
             if done {f.finish(&mut painted);} else if n==0 {f.idle(&mut painted);}
-            // Also during output that never pauses.
-            if checked.elapsed().as_secs()>=2 {f.refresh();checked=Instant::now();}
         }
         if let Some(f)=filter.as_mut().filter(|f|!done && f.waiting() && painted.len()<65536 && redraws(&painted)) {
             if kept.get_or_insert_with(Instant::now).elapsed()<TOGETHER {

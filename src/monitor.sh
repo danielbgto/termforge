@@ -43,36 +43,78 @@ case "$mode" in
         fi ;;
 esac
 [ -n "$interfaces" ] || interfaces=unavailable
-snapshot() {
-    awk -v names="$interfaces" -v mode="$mode" '
-    BEGIN{split(names,parts," ");for(k in parts) selected[parts[k]]=1}
-    $1=="cpu" {for(i=2;i<=9;i++) total+=$i;idle=$5+$6}
-    $1=="MemTotal:" {mem=$2}
-    $1=="MemAvailable:" {avail=$2}
-    FILENAME=="/proc/net/dev" && $1~/:$/ && NF==17 {
-        sub(/:$/,"",$1)
-        if((mode==3 && $1!="lo") || (mode!=3 && ($1 in selected))) {rx+=$2;tx+=$10;found=1}
+# One program reads and prints everything. A sample then needs only one more process,
+# the one that waits. Users and disks change slowly, so ask for them every ten seconds.
+exec awk -v host="$host" -v names="$interfaces" -v mode="$mode" -v mask="$mask" -v delay="$delay" '
+function enabled(bit) {return int(mask/bit)%2}
+function run(command,  line) {while ((command | getline line)>0); close(command)}
+function sample(  line,f,n,i) {
+    total=idle=mem=avail=rx=tx=up=found=0
+    while ((getline line < "/proc/stat")>0) if (line ~ /^cpu /) {
+        n=split(line,f," ")
+        for (i=2;i<=9 && i<=n;i++) total+=f[i]
+        idle=f[5]+f[6]
+        break
     }
-    FILENAME=="/proc/uptime" {up=$1}
-    END{printf "%.0f %.0f %.0f %.0f %.0f %.0f %.2f %d\n",total,idle,mem,avail,rx,tx,up,found}
-    ' /proc/stat /proc/meminfo /proc/net/dev /proc/uptime
+    close("/proc/stat")
+    while ((getline line < "/proc/meminfo")>0) {
+        split(line,f," ")
+        if (f[1]=="MemTotal:") mem=f[2]
+        if (f[1]=="MemAvailable:") {avail=f[2];break}
+    }
+    close("/proc/meminfo")
+    while ((getline line < "/proc/net/dev")>0) if (split(line,f," ")==17 && f[1] ~ /:$/) {
+        sub(/:$/,"",f[1])
+        if ((mode==3 && f[1]!="lo") || (mode!=3 && (f[1] in chosen))) {rx+=f[2];tx+=f[10];found=1}
+    }
+    close("/proc/net/dev")
+    if ((getline line < "/proc/uptime")>0) {split(line,f," ");up=f[1]}
+    close("/proc/uptime")
 }
-set -- $(snapshot)
-last=$1; idle=$2; rx=$5; tx=$6; up=$7
-sleep 1
-while : ; do
-    set -- $(snapshot)
-    cpu=-; ram=-; net=-; uptime=-; users=-; disks=-
-    if enabled 1; then cpu=$(awk -v d="$(($1-last))" -v i="$(($2-idle))" 'BEGIN{printf "CPU %.0f%%",(d>0?100*(d-i)/d:0)}'); fi
-    if enabled 2; then ram=$(awk -v m="$3" -v a="$4" 'BEGIN{printf "RAM %.1f / %.1f GiB",(m-a)/1048576,m/1048576}'); fi
-    if enabled 4; then
-        if [ "$8" != 1 ]; then net="Down —  Up — · $interfaces"
-        else net=$(awk -v r="$(($5-rx))" -v t="$(($6-tx))" -v now="$7" -v old="$up" 'BEGIN{d=now-old;if(d>0)printf "Down %.2f  Up %.2f MiB/s",(r<0?0:r)/1048576/d,(t<0?0:t)/1048576/d}'); net="$net · $interfaces"; fi
-    fi
-    if enabled 8; then uptime=$(awk -v n="$7" 'BEGIN{printf "Uptime %dd %dh %dm",n/86400,n/3600%24,n/60%60}'); fi
-    if enabled 16; then users=$(who 2>/dev/null | awk '!seen[$1]++ && n++<10 {s=s" "$1} END{print "Users" (s?s:" —")}'); fi
-    if enabled 32; then disks=$(df -lP -x tmpfs -x devtmpfs -x squashfs 2>/dev/null | awk 'NR>1 && NR<18 && match($0,/ [0-9]+% +\//) {s=substr($0,RSTART+1,RLENGTH-1);split(s,p," ");printf "%s %s  ",substr($0,RSTART+RLENGTH-1),p[1]}'); fi
-    printf 'TF18\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$host" "$cpu" "$ram" "$net" "$uptime" "$users" "$disks" || exit
-    last=$1; idle=$2; rx=$5; tx=$6; up=$7
-    sleep "$delay"
-done
+function people(  command,line,f,seen,n,text) {
+    command="exec who 2>/dev/null"
+    while ((command | getline line)>0) {
+        split(line,f," ")
+        if (!(f[1] in seen) && n<10) {seen[f[1]]=1;n++;text=text " " f[1]}
+    }
+    close(command)
+    return "Users" (text ? text : " —")
+}
+function storage(  command,line,f,n,text) {
+    command="exec df -lP -x tmpfs -x devtmpfs -x squashfs 2>/dev/null"
+    while ((command | getline line)>0) if (++n>1 && n<18 && match(line,/ [0-9]+% +\//)) {
+        split(substr(line,RSTART+1,RLENGTH-1),f," ")
+        text=text substr(line,RSTART+RLENGTH-1) " " f[1] "  "
+    }
+    close(command)
+    return text
+}
+BEGIN {
+    n=split(names,part," ")
+    for (i=1;i<=n;i++) chosen[part[i]]=1
+    users=disks="-"
+    slow=int((9+delay)/delay)
+    sample()
+    for (round=0;;round++) {
+        old_total=total;old_idle=idle;old_rx=rx;old_tx=tx;old_up=up
+        run("exec sleep " (round ? delay : 1))
+        sample()
+        cpu=ram=net=uptime="-"
+        busy=total-old_total
+        if (enabled(1)) cpu=sprintf("CPU %.0f%%",busy>0 ? 100*(busy-(idle-old_idle))/busy : 0)
+        if (enabled(2)) ram=sprintf("RAM %.1f / %.1f GiB",(mem-avail)/1048576,mem/1048576)
+        if (enabled(4)) {
+            time=up-old_up
+            net="Down —  Up —"
+            if (found && time>0) net=sprintf("Down %.2f  Up %.2f MiB/s",(rx<old_rx ? 0 : rx-old_rx)/1048576/time,(tx<old_tx ? 0 : tx-old_tx)/1048576/time)
+            net=net " · " names
+        }
+        if (enabled(8)) uptime=sprintf("Uptime %dd %dh %dm",up/86400,up/3600%24,up/60%60)
+        if (round%slow==0) {
+            if (enabled(16)) users=people()
+            if (enabled(32)) disks=storage()
+        }
+        printf "TF18\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n",host,cpu,ram,net,uptime,users,disks
+        fflush()
+    }
+}'

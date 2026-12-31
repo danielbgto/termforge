@@ -139,7 +139,7 @@ pub struct Desktop {
     pub ui:Rc<Ui>,pub pane:gtk::Paned,pub side:gtk::Box,pub manage:gtk::Box,
     pub strip:gtk::ScrolledWindow,pub status:gtk::Box,pub drawer:Rc<crate::drawer::Drawer>,
     shortcuts:Vec<Shortcut>,
-    service:RefCell<Option<tray::Service>>,starting:Cell<bool>,asking:Cell<bool>,
+    service:RefCell<Option<tray::Service>>,starting:Cell<bool>,asking:Cell<bool>,guarding:Cell<bool>,
     minimized:Cell<bool>,mono:Cell<bool>,
     // The last saved choices for the toolbar and the panel.
     bars:Cell<(bool,bool)>,
@@ -156,12 +156,21 @@ pub fn shortcut(db:&rusqlite::Connection,id:&str,default:&str)->String {
     if others.iter().any(|k|!k.is_empty() && keys(k)==keys(default)) {String::new()} else {default.to_owned()}
 }
 
+thread_local! {
+    static DESKTOP:RefCell<std::rc::Weak<Desktop>>=const {RefCell::new(std::rc::Weak::new())};
+}
+pub fn tray_event() {
+    let Some(d)=DESKTOP.with(|d|d.borrow().upgrade()) else {return};
+    let window=d.ui.window.upgrade();
+    if let Some(w)=window {d.poll(&w);}
+}
+
 impl Desktop {
     pub fn new(ui:Rc<Ui>,pane:&gtk::Paned,side:&gtk::Box,manage:&gtk::Box,strip:&gtk::ScrolledWindow,
                status:&gtk::Box,drawer:Rc<crate::drawer::Drawer>,shortcuts:Vec<Shortcut>)->Rc<Self> {
         Rc::new(Self{ui,pane:pane.clone(),side:side.clone(),manage:manage.clone(),strip:strip.clone(),
             status:status.clone(),drawer,shortcuts,
-            service:RefCell::new(None),starting:Cell::new(false),asking:Cell::new(false),
+            service:RefCell::new(None),starting:Cell::new(false),asking:Cell::new(false),guarding:Cell::new(false),
             minimized:Cell::new(false),mono:Cell::new(false),bars:Cell::default(),prefs_window:glib::WeakRef::new()})
     }
     fn active(&self)->bool {
@@ -188,14 +197,28 @@ impl Desktop {
                 Ok(s)=>{
                     d.service.replace(Some(s));
                     if startup && config.on("tray_start") && d.active() {
-                        if let Some(w)=d.ui.window.upgrade() {w.set_visible(false);}
+                        if let Some(w)=d.ui.window.upgrade() {w.set_visible(false);d.guard();}
                     }
+                    // Events that came before the service was in its place.
+                    tray_event();
                 }
                 Err(e)=>d.ui.note.set_text(&e),
             }
         });
     }
-    fn stow(&self,w:&gtk::ApplicationWindow) {
+    // Without a window and without a tray icon there would be no way back. The icon
+    // says when it goes, but not if its helper ends for another reason.
+    fn guard(self:&Rc<Self>) {
+        if self.guarding.replace(true) {return;}
+        let weak=Rc::downgrade(self);
+        glib::timeout_add_seconds_local(5,move ||{
+            let Some(d)=weak.upgrade() else {return glib::ControlFlow::Break};
+            let Some(w)=d.ui.window.upgrade().filter(|w|!w.is_visible()) else {d.guarding.set(false);return glib::ControlFlow::Break};
+            d.poll(&w);
+            glib::ControlFlow::Continue
+        });
+    }
+    fn stow(self:&Rc<Self>,w:&gtk::ApplicationWindow) {
         if Settings::load(&self.ui).on("minimize_to_taskbar") {
             self.minimized.set(true);
             w.minimize();
@@ -204,6 +227,7 @@ impl Desktop {
                 w.set_default_size(w.width(),w.height());
             }
             w.set_visible(false);
+            self.guard();
         }
     }
     fn restore(&self,w:&gtk::ApplicationWindow) {
@@ -211,7 +235,7 @@ impl Desktop {
         w.unminimize();
         w.present();
     }
-    fn poll(&self,w:&gtk::ApplicationWindow) {
+    fn poll(self:&Rc<Self>,w:&gtk::ApplicationWindow) {
         use tray::Event::*;
         let mut events=vec![];
         let mut closed=false;
@@ -340,14 +364,19 @@ impl Desktop {
         self.apply(&cfg,true);
         let d=self.clone();
         w.connect_close_request(move |win|{d.exit(win,false);glib::Propagation::Stop});
-        let weak=Rc::downgrade(self);
-        glib::timeout_add_local(Duration::from_millis(180),move ||{
-            let Some(d)=weak.upgrade() else {return glib::ControlFlow::Break};
-            let Some(w)=d.ui.window.upgrade() else {return glib::ControlFlow::Break};
-            d.poll(&w);
-            crate::available::update(&d.ui);
-            glib::ControlFlow::Continue
-        });
+        DESKTOP.with(|d|d.replace(Rc::downgrade(self)));
+        tray_event();
+        // Whatever a change forgot to report is right before the pointer or the keyboard
+        // reaches the menus and the buttons.
+        for part in [Some(self.strip.clone().upcast::<gtk::Widget>()),self.menu_bar()].into_iter().flatten() {
+            let (pointer,focus)=(gtk::EventControllerMotion::new(),gtk::EventControllerFocus::new());
+            pointer.connect_enter(|_,_,_|crate::zoom::with_owner(crate::available::update));
+            focus.connect_enter(|_|crate::zoom::with_owner(crate::available::update));
+            part.add_controller(pointer);
+            part.add_controller(focus);
+        }
+        w.connect_is_active_notify(|_|crate::available::soon());
+        crate::available::soon();
         w.present();
         if cfg.on("autolocal") {crate::local(&self.ui.tabs);}
     }
